@@ -1,0 +1,199 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from unittest.mock import patch
+
+from miki import OpenAIClient
+from miki.core import DEFAULT_BASE_URL, DEFAULT_MODEL
+
+
+class FakeOpenAIHandler(BaseHTTPRequestHandler):
+    requests: list[dict[str, Any]] = []
+    mode = "normal"
+    failures_left = 0
+
+    def log_message(self, format, *args):  # noqa: A002
+        return
+
+    def do_GET(self):
+        if self.path != "/v1/models":
+            self.send_error(404)
+            return
+        if self.mode == "bad_models_json":
+            self._send_raw(b"{bad json")
+            return
+        if self.mode == "models_with_context":
+            self._send_json({"data": [{"id": "fake-model", "meta": {"context": 12345}}]})
+            return
+        self._send_json({"data": [{"id": "fake-model"}]})
+
+    def do_POST(self):
+        length = int(self.headers.get("content-length", "0"))
+        payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        self.requests.append(payload)
+        if self.path == "/tokenize":
+            if self.mode == "tokenize":
+                self._send_json({"tokens": [1, 2, 3, 4]})
+                return
+            self.send_error(404)
+            return
+        if self.path != "/v1/chat/completions":
+            self.send_error(404)
+            return
+        if self.mode == "flaky_completion" and self.failures_left > 0:
+            type(self).failures_left -= 1
+            self.send_response(500)
+            self.send_header("content-type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":"temporary"}')
+            return
+        if payload.get("stream"):
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.end_headers()
+            if self.mode == "bad_stream_json":
+                self.wfile.write(b"data: {bad json\n\n")
+                return
+            self.wfile.write(b'data: {"choices":[{"delta":{"content":"hel"}}]}\n\n')
+            self.wfile.write(b'data: {"choices":[{"delta":{"content":"lo"}}]}\n\n')
+            self.wfile.write(b"data: [DONE]\n\n")
+            return
+        if self.mode == "bad_completion_json":
+            self._send_raw(b"{bad json")
+            return
+        self._send_json({"choices": [{"message": {"content": "complete"}}]})
+
+    def _send_raw(self, data):
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_json(self, payload):
+        data = json.dumps(payload).encode("utf-8")
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class OpenAIClientTests(unittest.TestCase):
+    def setUp(self):
+        FakeOpenAIHandler.requests = []
+        FakeOpenAIHandler.mode = "normal"
+        FakeOpenAIHandler.failures_left = 0
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeOpenAIHandler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        host, port = self.server.server_address
+        self.client = OpenAIClient(base_url=f"http://{host}:{port}/v1", api_key="test", model="fake-model", retry_delay=0)
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+    def test_defaults_match_bundled_profile(self):
+        with patch.dict("os.environ", {}, clear=True):
+            client = OpenAIClient()
+        self.assertEqual(client.base_url, DEFAULT_BASE_URL)
+        self.assertEqual(client.model, DEFAULT_MODEL)
+
+    def test_list_models(self):
+        self.assertEqual(self.client.list_models()[0]["id"], "fake-model")
+
+    def test_context_window_for_model_reads_metadata(self):
+        FakeOpenAIHandler.mode = "models_with_context"
+        self.assertEqual(self.client.context_window_for_model(), 12345)
+
+    def test_token_count_uses_root_tokenize_when_available(self):
+        FakeOpenAIHandler.mode = "tokenize"
+        self.assertEqual(self.client.token_count("hello"), 4)
+        self.assertEqual(FakeOpenAIHandler.requests[-1], {"content": "hello", "model": "fake-model"})
+
+    def test_complete_text(self):
+        result = asyncio.run(self.client.complete_text([{"role": "user", "content": "hi"}]))
+        self.assertEqual(result, "complete")
+        self.assertEqual(
+            FakeOpenAIHandler.requests[-1],
+            {"model": "fake-model", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+        )
+
+    def test_complete_text_can_send_tool_choice(self):
+        tools = [{"type": "function", "function": {"name": "noop", "description": "No-op.", "parameters": {}}}]
+        result = asyncio.run(
+            self.client.complete_text(
+                [{"role": "user", "content": "hi"}],
+                tools=tools,
+                tool_choice="none",
+            )
+        )
+        self.assertEqual(result, "complete")
+        self.assertEqual(FakeOpenAIHandler.requests[-1]["tools"], tools)
+        self.assertEqual(FakeOpenAIHandler.requests[-1]["tool_choice"], "none")
+
+    def test_complete_text_adds_extra_body(self):
+        client = OpenAIClient(
+            base_url=self.client.base_url,
+            api_key="test",
+            model="fake-model",
+            extra_body={"chat_template_kwargs": {"preserve_thinking": True}},
+            retry_delay=0,
+        )
+        result = asyncio.run(client.complete_text([{"role": "user", "content": "hi"}]))
+        self.assertEqual(result, "complete")
+        self.assertEqual(
+            FakeOpenAIHandler.requests[-1]["chat_template_kwargs"],
+            {"preserve_thinking": True},
+        )
+
+    def test_stream_chat(self):
+        async def collect():
+            chunks = []
+            async for chunk in self.client.stream_chat([{"role": "user", "content": "hi"}]):
+                chunks.append(chunk["choices"][0]["delta"]["content"])
+            return chunks
+
+        self.assertEqual(asyncio.run(collect()), ["hel", "lo"])
+        self.assertEqual(
+            FakeOpenAIHandler.requests[-1],
+            {"model": "fake-model", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+        )
+
+    def test_list_models_reports_invalid_json(self):
+        FakeOpenAIHandler.mode = "bad_models_json"
+        with self.assertRaisesRegex(RuntimeError, "Invalid JSON from GET /models"):
+            self.client.list_models()
+
+    def test_complete_text_reports_invalid_json(self):
+        FakeOpenAIHandler.mode = "bad_completion_json"
+        with self.assertRaisesRegex(RuntimeError, "Invalid JSON from POST /chat/completions"):
+            asyncio.run(self.client.complete_text([{"role": "user", "content": "hi"}]))
+
+    def test_complete_text_retries_failed_requests(self):
+        FakeOpenAIHandler.mode = "flaky_completion"
+        FakeOpenAIHandler.failures_left = 5
+        result = asyncio.run(self.client.complete_text([{"role": "user", "content": "hi"}]))
+        self.assertEqual(result, "complete")
+        self.assertEqual(len(FakeOpenAIHandler.requests), 6)
+
+    def test_stream_chat_reports_invalid_json(self):
+        FakeOpenAIHandler.mode = "bad_stream_json"
+
+        async def collect():
+            async for _chunk in self.client.stream_chat([{"role": "user", "content": "hi"}]):
+                pass
+
+        with self.assertRaisesRegex(RuntimeError, "Invalid streaming JSON from POST /chat/completions"):
+            asyncio.run(collect())
+
+
+if __name__ == "__main__":
+    unittest.main()

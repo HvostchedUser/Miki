@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+.DS_Store
+.idea/
+.vscode/
+.miki/
+dist/
+build/
+*.egg-info/
+
+# Local research material is not part of the distributed project.
+research/
+
+# Local design notes and experimental extension pack are not distributed.
+MIKI_DESIGN.md
+Extensions/
