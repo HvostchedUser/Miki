@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from miki import OpenAIClient
+from miki.client import APPROXIMATE_IMAGE_TOKENS, StarlightClient
 from miki.core import DEFAULT_BASE_URL, DEFAULT_MODEL
 
 
@@ -51,6 +53,12 @@ class FakeOpenAIHandler(BaseHTTPRequestHandler):
             self.send_header("content-type", "application/json")
             self.end_headers()
             self.wfile.write(b'{"error":"temporary"}')
+            return
+        if self.mode == "client_error":
+            self.send_response(400)
+            self.send_header("content-type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":{"message":"unsupported field"}}')
             return
         if payload.get("stream"):
             self.send_response(200)
@@ -109,6 +117,32 @@ class OpenAIClientTests(unittest.TestCase):
     def test_list_models(self):
         self.assertEqual(self.client.list_models()[0]["id"], "fake-model")
 
+    def test_private_ca_is_used_for_https_requests(self):
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = b'{"data":[{"id":"secure-model"}]}'
+        ssl_context = object()
+        with (
+            patch(
+                "miki.client.ssl.create_default_context",
+                return_value=ssl_context,
+            ) as create_context,
+            patch(
+                "miki.client.urllib.request.urlopen",
+                return_value=response,
+            ) as open_url,
+        ):
+            client = OpenAIClient(
+                base_url="https://inference.example/v1",
+                api_key="test",
+                model="secure-model",
+                ca_file="~/private-ca.crt",
+            )
+            self.assertEqual(client.list_models()[0]["id"], "secure-model")
+
+        expected_ca = os.path.abspath(os.path.expanduser("~/private-ca.crt"))
+        create_context.assert_called_once_with(cafile=expected_ca)
+        self.assertIs(open_url.call_args.kwargs["context"], ssl_context)
+
     def test_context_window_for_model_reads_metadata(self):
         FakeOpenAIHandler.mode = "models_with_context"
         self.assertEqual(self.client.context_window_for_model(), 12345)
@@ -139,6 +173,68 @@ class OpenAIClientTests(unittest.TestCase):
         self.assertEqual(FakeOpenAIHandler.requests[-1]["tools"], tools)
         self.assertEqual(FakeOpenAIHandler.requests[-1]["tool_choice"], "none")
 
+    def test_complete_text_applies_current_output_token_limit(self):
+        result = asyncio.run(
+            self.client.complete_text(
+                [{"role": "user", "content": "hi"}],
+                max_output_tokens=321,
+            )
+        )
+        self.assertEqual(result, "complete")
+        self.assertEqual(FakeOpenAIHandler.requests[-1]["max_completion_tokens"], 321)
+
+    def test_output_limit_tightens_configured_legacy_field(self):
+        client = OpenAIClient(
+            base_url=self.client.base_url,
+            api_key="test",
+            model="fake-model",
+            extra_body={"max_tokens": 900},
+            retry_delay=0,
+        )
+        asyncio.run(
+            client.complete_text(
+                [{"role": "user", "content": "hi"}],
+                max_output_tokens=500,
+            )
+        )
+        payload = FakeOpenAIHandler.requests[-1]
+        self.assertEqual(payload["max_tokens"], 500)
+        self.assertNotIn("max_completion_tokens", payload)
+
+    def test_output_limit_never_loosens_configured_limit(self):
+        client = OpenAIClient(
+            base_url=self.client.base_url,
+            api_key="test",
+            model="fake-model",
+            extra_body={"max_completion_tokens": 200},
+            retry_delay=0,
+        )
+        asyncio.run(
+            client.complete_text(
+                [{"role": "user", "content": "hi"}],
+                max_output_tokens=500,
+            )
+        )
+        self.assertEqual(FakeOpenAIHandler.requests[-1]["max_completion_tokens"], 200)
+
+    def test_output_limit_never_sends_legacy_and_current_fields_together(self):
+        client = OpenAIClient(
+            base_url=self.client.base_url,
+            api_key="test",
+            model="fake-model",
+            extra_body={"max_tokens": 300, "max_completion_tokens": 200},
+            retry_delay=0,
+        )
+        asyncio.run(
+            client.complete_text(
+                [{"role": "user", "content": "hi"}],
+                max_output_tokens=500,
+            )
+        )
+        payload = FakeOpenAIHandler.requests[-1]
+        self.assertEqual(payload["max_tokens"], 200)
+        self.assertNotIn("max_completion_tokens", payload)
+
     def test_complete_text_adds_extra_body(self):
         client = OpenAIClient(
             base_url=self.client.base_url,
@@ -167,6 +263,63 @@ class OpenAIClientTests(unittest.TestCase):
             {"model": "fake-model", "messages": [{"role": "user", "content": "hi"}], "stream": True},
         )
 
+    def test_stream_retry_remains_safe_after_role_only_frame(self):
+        attempts = 0
+
+        def stream_once(_payload):
+            nonlocal attempts
+            attempts += 1
+            yield {"choices": [{"delta": {"role": "assistant"}}]}
+            if attempts == 1:
+                raise ConnectionError("gateway closed while loading the model")
+            yield {"choices": [{"delta": {"content": "ready"}}]}
+
+        client = OpenAIClient(
+            base_url=self.client.base_url,
+            api_key="test",
+            model="fake-model",
+            retries=1,
+            retry_delay=0,
+        )
+        with patch.object(client, "_stream_chat_once", side_effect=stream_once):
+            chunks = list(client._stream_chat_sync({}))
+
+        self.assertEqual(attempts, 2)
+        self.assertEqual(chunks[-1]["choices"][0]["delta"]["content"], "ready")
+
+    def test_stream_does_not_retry_after_model_output(self):
+        attempts = 0
+
+        def stream_once(_payload):
+            nonlocal attempts
+            attempts += 1
+            yield {"choices": [{"delta": {"content": "started"}}]}
+            raise ConnectionError("gateway closed after output")
+
+        client = OpenAIClient(
+            base_url=self.client.base_url,
+            api_key="test",
+            model="fake-model",
+            retries=2,
+            retry_delay=0,
+        )
+        with patch.object(client, "_stream_chat_once", side_effect=stream_once):
+            with self.assertRaises(ConnectionError):
+                list(client._stream_chat_sync({}))
+
+        self.assertEqual(attempts, 1)
+
+    def test_stream_chat_applies_output_token_limit(self):
+        async def collect():
+            async for _chunk in self.client.stream_chat(
+                [{"role": "user", "content": "hi"}],
+                max_output_tokens=123,
+            ):
+                pass
+
+        asyncio.run(collect())
+        self.assertEqual(FakeOpenAIHandler.requests[-1]["max_completion_tokens"], 123)
+
     def test_list_models_reports_invalid_json(self):
         FakeOpenAIHandler.mode = "bad_models_json"
         with self.assertRaisesRegex(RuntimeError, "Invalid JSON from GET /models"):
@@ -184,6 +337,24 @@ class OpenAIClientTests(unittest.TestCase):
         self.assertEqual(result, "complete")
         self.assertEqual(len(FakeOpenAIHandler.requests), 6)
 
+    def test_complete_text_does_not_retry_nonretryable_client_error(self):
+        FakeOpenAIHandler.mode = "client_error"
+        with self.assertRaisesRegex(RuntimeError, "HTTP 400"):
+            asyncio.run(self.client.complete_text([{"role": "user", "content": "hi"}]))
+        self.assertEqual(len(FakeOpenAIHandler.requests), 1)
+
+    def test_complete_text_can_disable_internal_retries_for_compaction(self):
+        FakeOpenAIHandler.mode = "flaky_completion"
+        FakeOpenAIHandler.failures_left = 5
+        with self.assertRaisesRegex(RuntimeError, "HTTP 500"):
+            asyncio.run(
+                self.client.complete_text(
+                    [{"role": "user", "content": "hi"}],
+                    max_retries=0,
+                )
+            )
+        self.assertEqual(len(FakeOpenAIHandler.requests), 1)
+
     def test_stream_chat_reports_invalid_json(self):
         FakeOpenAIHandler.mode = "bad_stream_json"
 
@@ -193,6 +364,43 @@ class OpenAIClientTests(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "Invalid streaming JSON from POST /chat/completions"):
             asyncio.run(collect())
+
+    def test_starlight_suffix_estimate_does_not_count_image_base64_as_text(self):
+        client = StarlightClient(model="fake-model", session_id="test-session")
+        client._remote_ready = True
+        client._remote_usage = {"estimated_head_tokens": 100}
+        short = [{
+            "role": "user",
+            "content": [{
+                "type": "image_url",
+                "image_url": {"url": "data:image/jpeg;base64,AAAA"},
+            }],
+        }]
+        large = [{
+            "role": "user",
+            "content": [{
+                "type": "image_url",
+                "image_url": {"url": "data:image/jpeg;base64," + "A" * 1_000_000},
+            }],
+        }]
+
+        short_count = client.session_token_count(short)
+        large_count = client.session_token_count(large)
+
+        self.assertEqual(short_count, large_count)
+        self.assertGreaterEqual(short_count, 100 + APPROXIMATE_IMAGE_TOKENS)
+        self.assertLess(short_count, 2_000)
+
+        client._remote_messages = short
+        client._remote_message_ids = ["message-1"]
+        placeholder = [{
+            "role": "user",
+            "content": [{
+                "type": "image_url",
+                "image_url": {"url": "[image]"},
+            }],
+        }]
+        self.assertEqual(client.session_token_count(placeholder), 100)
 
 
 if __name__ == "__main__":

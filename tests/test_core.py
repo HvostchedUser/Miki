@@ -6,6 +6,7 @@ import os
 import tempfile
 import textwrap
 import unittest
+import warnings
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -16,6 +17,8 @@ from miki import (
     HookInterrupt,
     JsonlSession,
     ModelPreset,
+    Provider,
+    ProviderCompactionResult,
     RunObserver,
     StreamEvent,
     StreamInterrupt,
@@ -27,11 +30,22 @@ from miki import (
     default_compact,
     load_model_preset,
     parse_tool_arguments,
+    register_provider,
     tool_schema,
+    unregister_provider,
     user_content,
 )
-from miki.core import DEFAULT_CONTEXT_WINDOW, DEFAULT_MODEL, context_window_from_model_metadata, maybe_await, tool_parameters
+from miki.core import (
+    DEFAULT_CONTEXT_WINDOW,
+    DEFAULT_MODEL,
+    DEFAULT_SYSTEM_PROMPT,
+    context_window_from_model_metadata,
+    maybe_await,
+    tool_parameters,
+)
+from miki.client import vision_context_window_from_model_metadata
 from miki.terminal import context_injections
+from miki.default_extensions.shell import sh as default_shell
 
 
 class FakeClient:
@@ -56,12 +70,27 @@ class FakeClient:
         self.stream_tool_choices: list[str | dict[str, Any] | None] = []
         self.complete_tools: list[list[dict[str, Any]] | None] = []
         self.complete_tool_choices: list[str | dict[str, Any] | None] = []
+        self.complete_output_limits: list[int | None] = []
+        self.stream_output_limits: list[int | None] = []
+        self.complete_retry_limits: list[int | None] = []
+        self.stream_retry_limits: list[int | None] = []
 
-    async def stream_chat(self, messages, tools=None, model=None, tool_choice=None):
+    async def stream_chat(
+        self,
+        messages,
+        tools=None,
+        model=None,
+        tool_choice=None,
+        *,
+        max_output_tokens=None,
+        max_retries=None,
+    ):
         self.stream_messages.append(messages)
         self.stream_models.append(model)
         self.stream_tools.append(tools)
         self.stream_tool_choices.append(tool_choice)
+        self.stream_output_limits.append(max_output_tokens)
+        self.stream_retry_limits.append(max_retries)
         if not self.streams:
             yield {"choices": [{"delta": {"content": "done"}}]}
             return
@@ -71,10 +100,21 @@ class FakeClient:
         for chunk in stream:
             yield chunk
 
-    async def complete_text(self, messages, model=None, tools=None, tool_choice=None):
+    async def complete_text(
+        self,
+        messages,
+        model=None,
+        tools=None,
+        tool_choice=None,
+        *,
+        max_output_tokens=None,
+        max_retries=None,
+    ):
         self.complete_messages.append(messages)
         self.complete_tools.append(tools)
         self.complete_tool_choices.append(tool_choice)
+        self.complete_output_limits.append(max_output_tokens)
+        self.complete_retry_limits.append(max_retries)
         if self.completions:
             return self.completions.pop(0)
         return self.completion
@@ -108,6 +148,9 @@ class SessionTests(unittest.TestCase):
         self.assertTrue(callable(default_compact))
         self.assertEqual(HookEvent("tool", "before", {}).target, "tool")
         self.assertEqual(StreamEvent("text", "x", "x").kind, "text")
+        hook_event = HookEvent("tool", "before", {})
+        hook_event.notify("**visible only to the user**")
+        self.assertEqual(hook_event._take_notifications(), ["**visible only to the user**"])
         self.assertTrue(issubclass(HookInterrupt, RuntimeError))
         self.assertTrue(issubclass(StreamInterrupt, RuntimeError))
         self.assertEqual(ToolResult("x").text, "x")
@@ -180,6 +223,26 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(agent.model, DEFAULT_MODEL)
             self.assertEqual(agent.context_window, DEFAULT_CONTEXT_WINDOW)
             self.assertEqual(agent.reasoning_history, "current_turn")
+            self.assertEqual(agent.system_prompt, DEFAULT_SYSTEM_PROMPT)
+            self.assertIn("always use feminine forms", agent.system_prompt)
+
+    async def test_extension_system_blocks_preserve_default_feminine_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ext = Path(tmp) / "ext.py"
+            ext.write_text(
+                "def setup(agent):\n"
+                "    agent.set_system_block('Coding Rules', 'Use the extension tools when useful.')\n",
+                encoding="utf-8",
+            )
+            agent = Agent(
+                session=JsonlSession.load(Path(tmp) / "s.jsonl"),
+                client=FakeClient(),
+                extensions=[str(ext)],
+            )
+
+            self.assertTrue(agent.system_prompt.startswith(DEFAULT_SYSTEM_PROMPT))
+            self.assertIn("always use feminine forms", agent.system_prompt)
+            self.assertIn("## Coding Rules", agent.system_prompt)
 
     async def test_agent_detects_context_window_from_model_metadata(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -192,6 +255,22 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(context_window_from_model_metadata({"context_length": "4096"}), 4096)
         self.assertEqual(context_window_from_model_metadata({"model_info": {"n_ctx": 8192}}), 8192)
         self.assertIsNone(context_window_from_model_metadata({"id": "plain"}))
+
+    def test_vision_context_window_metadata_parser_keeps_separate_ceiling(self):
+        metadata = {
+            "id": "multimodal",
+            "meta": {"context": 147_456, "vision_context": 98_304},
+        }
+        self.assertEqual(context_window_from_model_metadata(metadata), 147_456)
+        self.assertEqual(
+            vision_context_window_from_model_metadata(metadata),
+            98_304,
+        )
+        self.assertIsNone(
+            vision_context_window_from_model_metadata(
+                {"id": "text-only", "meta": {"context": 32_768}}
+            )
+        )
 
     async def test_agent_uses_model_preset(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -224,6 +303,16 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             session.append({"type": "assistant", "text": "answer", "reasoning": "private"})
             messages = Agent(session=session, client=FakeClient(), model_preset="qwen36-35b-a3b").build_context()
             self.assertEqual(messages[-1]["reasoning_content"], "private")
+
+    def test_qwen38_preset_uses_dynamic_vision_and_xhigh_reasoning(self):
+        preset = load_model_preset("qwen38-27b")
+        self.assertEqual(preset.model, "qwen38-27b")
+        self.assertEqual(preset.reasoning_history, "preserve")
+        self.assertEqual(preset.extra_body["reasoning_effort"], "xhigh")
+        self.assertEqual(
+            preset.extra_body["chat_template_kwargs"],
+            {"preserve_thinking": True, "reasoning_effort": "xhigh"},
+        )
 
     async def test_reasoning_history_can_be_stripped(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -275,9 +364,81 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             client = FakeClient(token_counter=lambda text: 123)
             agent = Agent(session=session, client=client, context_window=1_000)
 
-            self.assertEqual(agent.context_usage()["estimated_tokens"], 123)
-            self.assertEqual(agent.context_usage()["estimated_tokens"], 123)
-            self.assertEqual(len(client.tokenize_calls), 1)
+            self.assertEqual(agent.context_usage()["estimated_tokens"], 246)
+            self.assertEqual(agent.context_usage()["estimated_tokens"], 246)
+            self.assertEqual(len(client.tokenize_calls), 2)
+
+    async def test_agent_token_estimate_counts_inline_images_without_tokenizing_base64(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeClient(token_counter=lambda text: max(1, len(text) // 4))
+            agent = Agent(
+                session=JsonlSession.load(Path(tmp) / "s.jsonl"),
+                client=client,
+                context_window=32_768,
+            )
+            short = [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "x" * 900},
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}},
+                ],
+            }]
+            large = [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "x" * 900},
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + "A" * 1_000_000}},
+                ],
+            }]
+
+            self.assertEqual(
+                agent.estimate_messages_tokens(short),
+                agent.estimate_messages_tokens(large),
+            )
+            self.assertLess(len(client.tokenize_calls[-1]), 2_000)
+            self.assertNotIn("data:image", client.tokenize_calls[-1])
+
+    async def test_agent_token_estimate_does_not_materialize_image_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session = JsonlSession.load(Path(tmp) / "s.jsonl")
+            session.append(
+                {
+                    "type": "user",
+                    "text": "inspect",
+                    "images": [str(Path(tmp) / "large-photo.jpg")],
+                }
+            )
+            agent = Agent(session=session, client=FakeClient())
+
+            with patch(
+                "miki.core.user_content",
+                side_effect=AssertionError("image data was materialized"),
+            ):
+                estimate = agent.estimate_session_tokens(exact=False)
+
+            self.assertGreaterEqual(estimate, 1_024)
+            content = agent.build_context(materialize_images=False)[-1]["content"]
+            self.assertEqual(content[1]["image_url"]["url"], "[image]")
+
+    async def test_maybe_compact_reports_context_usage_below_threshold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session = JsonlSession.load(Path(tmp) / "s.jsonl")
+            session.append({"type": "user", "text": "hello"})
+            agent = Agent(session=session, client=FakeClient(), context_window=1_000)
+            updates: list[dict[str, Any]] = []
+
+            compacted = await agent.maybe_compact(
+                observer=RunObserver(on_context_usage=updates.append)
+            )
+
+            self.assertFalse(compacted)
+            self.assertEqual(len(updates), 1)
+            self.assertEqual(updates[0]["context_window"], 1_000)
+            self.assertEqual(updates[0]["compact_at_tokens"], 900)
+            self.assertEqual(
+                updates[0]["remaining_before_compaction"],
+                900 - updates[0]["estimated_tokens"],
+            )
 
     async def test_agent_estimates_model_visible_context_not_raw_log_entries(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -312,9 +473,18 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
             estimated = agent.estimate_session_tokens(exact=False)
             visible_estimate = agent.estimate_messages_tokens(agent.build_context(), exact=False)
+            tool_estimate = agent.estimate_text_tokens(
+                json.dumps(
+                    agent.tool_schemas(),
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    default=repr,
+                ),
+                exact=False,
+            )
             raw_log_estimate = agent.estimate_text_tokens(json.dumps(session.active_entries()), exact=False)
 
-            self.assertEqual(estimated, visible_estimate)
+            self.assertEqual(estimated, visible_estimate + tool_estimate)
             self.assertLess(estimated, raw_log_estimate)
 
     async def test_agent_estimates_tokens_when_tokenizer_is_unavailable(self):
@@ -386,6 +556,33 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("old summary", messages[1]["content"])
             self.assertFalse(any(message.get("content") == "old" for message in messages[2:]))
             self.assertTrue(any(message.get("content") == "new" for message in messages[2:]))
+
+    async def test_unusable_provider_checkpoint_falls_back_to_portable_summary(self):
+        class BrokenAdapter:
+            def accepts_checkpoint(self, _state):
+                raise RuntimeError("checkpoint validation failed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session = JsonlSession.load(Path(tmp) / "s.jsonl")
+            session.append({"type": "user", "text": "retained"})
+            session.append(
+                {
+                    "type": "compact",
+                    "first_kept": 0,
+                    "summary": "portable recovery memory",
+                    "provider_state": {"opaque": "must-not-leak"},
+                }
+            )
+            agent = Agent(session=session, client=FakeClient())
+
+            without_adapter = json.dumps(agent.build_context(), ensure_ascii=False)
+            self.assertIn("portable recovery memory", without_adapter)
+            self.assertNotIn("must-not-leak", without_adapter)
+
+            agent.compaction_adapter = BrokenAdapter()
+            broken_adapter = json.dumps(agent.build_context(), ensure_ascii=False)
+            self.assertIn("portable recovery memory", broken_adapter)
+            self.assertNotIn("must-not-leak", broken_adapter)
 
     async def test_compaction_boundary_keeps_valid_tool_call_context(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -594,6 +791,33 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(str(Path(launch_tmp).resolve()), result)
         self.assertNotIn(str(Path(other_tmp).resolve()), result)
 
+    async def test_default_shell_normalizes_timeout_and_reaps_every_error_path(self):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            completed = await default_shell("printf ready", timeout="1")
+            timed_out = await default_shell("sleep 1", timeout="0.01")
+            with self.assertRaisesRegex(ValueError, "positive number of seconds"):
+                await default_shell("printf never-started", timeout="not-a-number")
+        self.assertIn("ready", completed)
+        self.assertIn("timed out after 0.01s", timed_out)
+        self.assertFalse(
+            [warning for warning in caught if issubclass(warning.category, RuntimeWarning)],
+            caught,
+        )
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups are not available")
+    async def test_default_shell_timeout_reaps_descendant_process_group(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "child.pid"
+            result = await default_shell(
+                f"sleep 30 & echo $! > {pid_file}; wait",
+                timeout=0.05,
+            )
+            self.assertIn("timed out", result)
+            child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
+
     async def test_agent_has_session_runtime_state_and_context_usage(self):
         with tempfile.TemporaryDirectory() as tmp:
             session = JsonlSession.load(Path(tmp) / "s.jsonl")
@@ -602,6 +826,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             agent.state.setdefault("little", {})["read_files"] = set()
             usage = agent.context_usage()
             self.assertIn("little", agent.state)
+            self.assertEqual(agent.compact_threshold, 0.90)
             self.assertGreaterEqual(usage["estimated_tokens"], 1)
             self.assertEqual(usage["context_window"], 1000)
             self.assertEqual(usage["remaining_tokens"], 1000 - usage["estimated_tokens"])
@@ -642,6 +867,37 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             synthetic = [entry for entry in agent.session.entries() if entry.get("synthetic")]
             self.assertEqual([entry["text"] for entry in synthetic], ["urgent", "normal"])
             self.assertEqual([entry["priority"] for entry in synthetic], ["high", "normal"])
+
+    async def test_external_queue_message_can_be_edited_and_removed_by_stable_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient())
+            agent.queue_message(
+                "first draft",
+                images=["one.png"],
+                kind="steer",
+                priority="high",
+                queue_id="queue-1",
+            )
+            agent.queue_message(
+                "edited draft",
+                images=["two.png"],
+                kind="steer",
+                priority="high",
+                queue_id="queue-1",
+            )
+            agent.queue_message("remove me", queue_id="queue-2")
+
+            self.assertEqual(agent.queued_message_ids(), ["queue-1", "queue-2"])
+            self.assertTrue(agent.remove_queued_message("queue-2"))
+            self.assertFalse(agent.remove_queued_message("queue-2"))
+            self.assertEqual(agent.queued_message_ids(), ["queue-1"])
+
+            [entry] = agent._drain_queued_messages()
+            self.assertEqual(entry["text"], "edited draft")
+            self.assertEqual(entry["images"], ["two.png"])
+            self.assertEqual(entry["queue_id"], "queue-1")
+            self.assertEqual(entry["kind"], "steer")
+            self.assertEqual(entry["priority"], "high")
 
     async def test_synthetic_user_context_is_one_shot_after_assistant_response(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -697,6 +953,417 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             agent.add_hook("generation.stream", guard)
             with self.assertRaisesRegex(StreamInterrupt, "no stream"):
                 await agent.run("go")
+
+    async def test_pending_steer_preempts_reasoning_to_tool_before_tool_execution(self):
+        streams = [
+            [
+                {"choices": [{"delta": {"reasoning_content": "plan "}}]},
+                {"choices": [{"delta": {"reasoning_content": "the change"}}]},
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_blocked",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "echo",
+                                            "arguments": '{"text":"must not run"}',
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+                {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+            ],
+            [{"choices": [{"delta": {"content": "changed course"}}]}],
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient(streams))
+            executed: list[str] = []
+            observed: list[tuple[str, str]] = []
+
+            async def echo(text: str) -> str:
+                executed.append(text)
+                return text
+
+            def reasoning(value: str) -> None:
+                observed.append(("reasoning", value))
+                if value == "plan ":
+                    agent.queue_message("steer now", priority="high", kind="steer")
+
+            agent.add_tool("echo", echo)
+            observer = RunObserver(
+                on_reasoning=reasoning,
+                on_text=lambda value: observed.append(("text", value)),
+                on_tool_call_text=lambda call, event: observed.append(("tool_call", event["arguments_delta"])),
+                on_tool_start=lambda call: observed.append(("tool_start", call["function"]["name"])),
+                on_tool_result=lambda call, result: observed.append(("tool_result", result)),
+                on_synthetic_user=lambda entry: observed.append(("synthetic_user", entry["text"])),
+            )
+
+            self.assertEqual(await agent.run("go", observer=observer, max_tool_rounds=3), "changed course")
+            self.assertEqual(executed, [])
+            self.assertEqual(
+                observed,
+                [
+                    ("reasoning", "plan "),
+                    ("reasoning", "the change"),
+                    ("synthetic_user", "steer now"),
+                    ("text", "changed course"),
+                ],
+            )
+            entries = agent.session.entries()
+            self.assertEqual(
+                [
+                    (
+                        entry["type"],
+                        entry.get("text", ""),
+                        entry.get("reasoning", ""),
+                        entry.get("kind", ""),
+                    )
+                    for entry in entries
+                ],
+                [
+                    ("user", "go", "", ""),
+                    ("assistant", "", "plan the change", ""),
+                    ("user", "steer now", "", "steer"),
+                    ("assistant", "changed course", "", ""),
+                ],
+            )
+            self.assertNotIn("warning", entries[1])
+            self.assertFalse(any(entry["type"] == "tool" for entry in entries))
+
+    async def test_pending_steer_preempts_reasoning_to_text_before_next_block(self):
+        streams = [
+            [
+                {"choices": [{"delta": {"reasoning_content": "first "}}]},
+                {"choices": [{"delta": {"reasoning_content": "second"}}]},
+                {"choices": [{"delta": {"content": "old answer must not appear"}}]},
+            ],
+            [{"choices": [{"delta": {"content": "new answer"}}]}],
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient(streams))
+            observed: list[tuple[str, str]] = []
+
+            def reasoning(value: str) -> None:
+                observed.append(("reasoning", value))
+                if value == "first ":
+                    agent.queue_message("answer differently", priority="high", kind="steer")
+
+            observer = RunObserver(
+                on_reasoning=reasoning,
+                on_text=lambda value: observed.append(("text", value)),
+                on_synthetic_user=lambda entry: observed.append(("synthetic_user", entry["text"])),
+            )
+
+            self.assertEqual(await agent.run("go", observer=observer, max_tool_rounds=3), "new answer")
+            self.assertEqual(
+                observed,
+                [
+                    ("reasoning", "first "),
+                    ("reasoning", "second"),
+                    ("synthetic_user", "answer differently"),
+                    ("text", "new answer"),
+                ],
+            )
+            entries = agent.session.entries()
+            self.assertEqual([entry["type"] for entry in entries], ["user", "assistant", "user", "assistant"])
+            self.assertEqual(entries[1].get("reasoning"), "first second")
+            self.assertEqual(entries[1].get("text"), "")
+            self.assertNotIn("warning", entries[1])
+            self.assertEqual(entries[2].get("kind"), "steer")
+            self.assertEqual(entries[3].get("text"), "new answer")
+
+    async def test_pending_steer_preserves_text_deltas_until_tool_boundary(self):
+        streams = [
+            [
+                {"choices": [{"delta": {"content": "draft "}}]},
+                {"choices": [{"delta": {"content": "continues"}}]},
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_blocked",
+                                        "type": "function",
+                                        "function": {"name": "echo", "arguments": '{"text":"no"}'},
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+            ],
+            [{"choices": [{"delta": {"content": "replacement"}}]}],
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient(streams))
+            executed: list[str] = []
+            observed: list[tuple[str, str]] = []
+
+            async def echo(text: str) -> str:
+                executed.append(text)
+                return text
+
+            def text_event(value: str) -> None:
+                observed.append(("text", value))
+                if value == "draft ":
+                    agent.queue_message("replace it", priority="high", kind="steer")
+
+            agent.add_tool("echo", echo)
+            observer = RunObserver(
+                on_text=text_event,
+                on_tool_start=lambda call: observed.append(("tool_start", call["function"]["name"])),
+                on_synthetic_user=lambda entry: observed.append(("synthetic_user", entry["text"])),
+            )
+
+            self.assertEqual(await agent.run("go", observer=observer, max_tool_rounds=3), "replacement")
+            self.assertEqual(executed, [])
+            self.assertEqual(
+                observed,
+                [
+                    ("text", "draft "),
+                    ("text", "continues"),
+                    ("synthetic_user", "replace it"),
+                    ("text", "replacement"),
+                ],
+            )
+            entries = agent.session.entries()
+            self.assertEqual([entry["type"] for entry in entries], ["user", "assistant", "user", "assistant"])
+            self.assertEqual(entries[1].get("text"), "draft continues")
+            self.assertNotIn("warning", entries[1])
+            self.assertFalse(any(entry["type"] == "tool" for entry in entries))
+
+    async def test_pending_steer_queued_during_tool_waits_for_result_then_inserts(self):
+        streams = [
+            [
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_echo",
+                                        "type": "function",
+                                        "function": {"name": "echo", "arguments": '{"text":"work"}'},
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+                {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+            ],
+            [
+                {"choices": [{"delta": {"reasoning_content": "reconsider "}}]},
+                {"choices": [{"delta": {"content": "done"}}]},
+            ],
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient(streams))
+            executed: list[str] = []
+            observed: list[tuple[str, str]] = []
+
+            async def echo(text: str) -> str:
+                executed.append(text)
+                agent.queue_message("steer after result", priority="high", kind="steer")
+                return f"result:{text}"
+
+            agent.add_tool("echo", echo)
+            observer = RunObserver(
+                on_tool_start=lambda call: observed.append(("tool_start", call["function"]["name"])),
+                on_tool_result=lambda call, result: observed.append(("tool_result", result)),
+                on_synthetic_user=lambda entry: observed.append(("synthetic_user", entry["text"])),
+                on_reasoning=lambda value: observed.append(("reasoning", value)),
+                on_text=lambda value: observed.append(("text", value)),
+            )
+
+            self.assertEqual(await agent.run("go", observer=observer, max_tool_rounds=3), "done")
+            self.assertEqual(executed, ["work"])
+            self.assertEqual(
+                observed,
+                [
+                    ("tool_start", "echo"),
+                    ("tool_result", "result:work"),
+                    ("synthetic_user", "steer after result"),
+                    ("reasoning", "reconsider "),
+                    ("text", "done"),
+                ],
+            )
+            entries = agent.session.entries()
+            self.assertEqual(
+                [entry["type"] for entry in entries],
+                ["user", "assistant", "tool", "user", "assistant"],
+            )
+            self.assertEqual(entries[2].get("result"), "result:work")
+            self.assertEqual(entries[3].get("text"), "steer after result")
+            self.assertEqual(entries[3].get("kind"), "steer")
+
+    async def test_pending_steer_never_splits_started_tool_json(self):
+        streams = [
+            [
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_echo",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "echo",
+                                            "arguments": '{"text":"',
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+                # Providers can interleave a content delta between argument
+                # chunks. Once call JSON starts it must still be completed
+                # before an urgent steer enters the model context.
+                {"choices": [{"delta": {"content": "Working…"}}]},
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "function": {"arguments": 'work"}'},
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+                {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+            ],
+            [{"choices": [{"delta": {"content": "steered answer"}}]}],
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = Agent(
+                session=JsonlSession.load(Path(tmp) / "s.jsonl"),
+                client=FakeClient(streams),
+            )
+            executed: list[str] = []
+            observed_arguments: list[str] = []
+
+            async def echo(text: str) -> str:
+                executed.append(text)
+                return f"result:{text}"
+
+            def tool_delta(call, event):
+                observed_arguments.append(event["arguments_delta"])
+                if len(observed_arguments) == 1:
+                    agent.queue_message(
+                        "steer after complete call", priority="high", kind="steer"
+                    )
+
+            agent.add_tool("echo", echo)
+            observer = RunObserver(on_tool_call_text=tool_delta)
+
+            self.assertEqual(
+                await agent.run("go", observer=observer, max_tool_rounds=3),
+                "steered answer",
+            )
+            self.assertEqual(observed_arguments, ['{"text":"', 'work"}'])
+            self.assertEqual(executed, ["work"])
+            entries = agent.session.entries()
+            tool_index = next(
+                index for index, entry in enumerate(entries) if entry["type"] == "tool"
+            )
+            steer_index = next(
+                index
+                for index, entry in enumerate(entries)
+                if entry["type"] == "user" and entry.get("kind") == "steer"
+            )
+            self.assertLess(tool_index, steer_index)
+
+    async def test_normal_followup_waits_for_completed_answer_across_tool_round(self):
+        streams = [
+            [
+                {"choices": [{"delta": {"reasoning_content": "use a tool"}}]},
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_echo",
+                                        "type": "function",
+                                        "function": {"name": "echo", "arguments": '{"text":"work"}'},
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+                {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+            ],
+            [{"choices": [{"delta": {"content": "original complete"}}]}],
+            [{"choices": [{"delta": {"content": "followup complete"}}]}],
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeClient(streams)
+            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=client)
+            executed: list[str] = []
+            observed: list[tuple[str, str]] = []
+
+            async def echo(text: str) -> str:
+                executed.append(text)
+                return f"result:{text}"
+
+            def reasoning(value: str) -> None:
+                observed.append(("reasoning", value))
+                agent.queue_message("next request", kind="followup")
+
+            agent.add_tool("echo", echo)
+            observer = RunObserver(
+                on_reasoning=reasoning,
+                on_tool_start=lambda call: observed.append(("tool_start", call["function"]["name"])),
+                on_tool_result=lambda call, result: observed.append(("tool_result", result)),
+                on_synthetic_user=lambda entry: observed.append(("synthetic_user", entry["text"])),
+                on_text=lambda value: observed.append(("text", value)),
+            )
+
+            self.assertEqual(await agent.run("go", observer=observer, max_tool_rounds=4), "followup complete")
+            self.assertEqual(executed, ["work"])
+            self.assertEqual(
+                observed,
+                [
+                    ("reasoning", "use a tool"),
+                    ("tool_start", "echo"),
+                    ("tool_result", "result:work"),
+                    ("text", "original complete"),
+                    ("synthetic_user", "next request"),
+                    ("text", "followup complete"),
+                ],
+            )
+            entries = agent.session.entries()
+            self.assertEqual(
+                [entry["type"] for entry in entries],
+                ["user", "assistant", "tool", "assistant", "user", "assistant"],
+            )
+            self.assertEqual(entries[3].get("text"), "original complete")
+            self.assertEqual(entries[4].get("text"), "next request")
+            self.assertEqual(entries[4].get("kind"), "followup")
+            second_request_users = [message for message in client.stream_messages[1] if message["role"] == "user"]
+            third_request_users = [message for message in client.stream_messages[2] if message["role"] == "user"]
+            self.assertNotIn("next request", [message.get("content") for message in second_request_users])
+            self.assertIn("next request", [message.get("content") for message in third_request_users])
 
     async def test_tool_call_streams_argument_deltas(self):
         stream1 = [
@@ -851,6 +1518,53 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 notices,
                 [{"target": "generation", "phase": "before", "reason": "user", "kind": "", "hook": "add_context"}],
             )
+
+    async def test_hook_notify_reaches_observer_but_never_model_context(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeClient()
+            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=client)
+
+            def before_generation(event, agent):
+                event.notify("## Index ready\n\n- 42 files")
+
+            def during_generation(event, agent):
+                if event.kind == "text":
+                    event.notify("Stream checkpoint")
+
+            agent.add_hook("generation.before", before_generation)
+            agent.add_hook("generation.stream", during_generation)
+            notifications: list[dict[str, Any]] = []
+            self.assertEqual(
+                await agent.run("go", observer=RunObserver(on_notification=notifications.append)),
+                "done",
+            )
+            self.assertEqual(
+                notifications,
+                [
+                    {
+                        "source": "extension",
+                        "text": "## Index ready\n\n- 42 files",
+                        "hook": "before_generation",
+                        "target": "generation",
+                        "phase": "before",
+                        "reason": "user",
+                        "kind": "",
+                    },
+                    {
+                        "source": "extension",
+                        "text": "Stream checkpoint",
+                        "hook": "during_generation",
+                        "target": "generation",
+                        "phase": "stream",
+                        "reason": "user",
+                        "kind": "text",
+                    },
+                ],
+            )
+            model_payload = json.dumps(client.stream_messages, ensure_ascii=False)
+            self.assertNotIn("Index ready", model_payload)
+            self.assertNotIn("Stream checkpoint", model_payload)
+            self.assertNotIn("Index ready", json.dumps(agent.session.entries(), ensure_ascii=False))
 
     async def test_agent_can_load_extension_tool_and_replay_session_extension(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1229,9 +1943,18 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
             agent.add_tool("fail", fail)
             results = []
-            observer = RunObserver(on_tool_result=lambda call, result: results.append(result))
+            details = []
+            observer = RunObserver(
+                on_tool_result=lambda call, result: results.append(result),
+                on_tool_result_detail=lambda call, result: details.append(result),
+            )
             self.assertEqual(await agent.run("go", observer=observer), "done")
             self.assertEqual(results, ["failed cleanly"])
+            self.assertEqual(len(details), 1)
+            self.assertIsInstance(details[0], ToolResult)
+            self.assertEqual(details[0].text, "failed cleanly")
+            self.assertTrue(details[0].is_error)
+            self.assertEqual(details[0].meta, {"code": "E_TEST"})
             tool_entry = [entry for entry in agent.session.entries() if entry.get("type") == "tool"][0]
             self.assertEqual(tool_entry["result"], "failed cleanly")
             self.assertTrue(tool_entry["is_error"])
@@ -1497,11 +2220,16 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(session.latest_compact()["summary"], "")
 
     async def test_custom_compactor_returns_only_summary_string(self):
+        class UnexpectedAdapter:
+            def is_available(self):
+                raise AssertionError("custom compactor must bypass provider adapter")
+
         with tempfile.TemporaryDirectory() as tmp:
             session = JsonlSession.load(Path(tmp) / "s.jsonl")
             for i in range(4):
                 session.append({"type": "user", "text": f"entry {i}"})
             agent = Agent(session=session, client=FakeClient(), keep_last=1)
+            agent.compaction_adapter = UnexpectedAdapter()
 
             async def custom_compact(agent, session, reason):
                 self.assertEqual(reason, "manual")
@@ -1561,7 +2289,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("Compaction fallback summary", summary)
             self.assertNotIn("compaction model returned empty summary", summary)
             self.assertNotIn("code_goal", summary)
-            self.assertEqual(len(client.complete_messages), 3)
+            self.assertEqual(len(client.complete_messages), 2)
 
     async def test_default_compactor_retries_empty_summary_before_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1615,6 +2343,28 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             original_tool = [entry for entry in session.entries() if entry.get("type") == "tool"][0]
             self.assertEqual(original_tool["args"]["content"], long_content)
 
+    async def test_fallback_memory_keeps_newest_recovery_details_under_tight_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session = JsonlSession.load(Path(tmp) / "s.jsonl")
+            session.append({"type": "user", "text": "older-" + ("x" * 20_000)})
+            session.append({"type": "assistant", "text": "NEWEST-CRITICAL-DETAIL"})
+            session.append({"type": "user", "text": "retained tail"})
+            agent = Agent(
+                session=session,
+                client=FakeClient(completion=""),
+                keep_last=1,
+                context_window=1_000,
+            )
+
+            self.assertTrue(await agent.maybe_compact("manual", force=True))
+            summary = session.latest_compact()["summary"]
+            self.assertIn("NEWEST-CRITICAL-DETAIL", summary)
+            self.assertIn("## Prior Summary", summary)
+            self.assertLessEqual(
+                len(summary.encode("utf-8")),
+                agent.compaction_summary_limit("manual"),
+            )
+
     async def test_compaction_can_use_reasoning_stream_when_content_is_empty(self):
         with tempfile.TemporaryDirectory() as tmp:
             session = JsonlSession.load(Path(tmp) / "s.jsonl")
@@ -1664,7 +2414,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             original_tool = [entry for entry in session.entries() if entry.get("type") == "tool"][0]
             self.assertEqual(original_tool["result"], long_result)
 
-    async def test_default_compactor_repairs_oversized_summary(self):
+    async def test_default_compactor_truncates_oversized_summary_without_repair_request(self):
         with tempfile.TemporaryDirectory() as tmp:
             session = JsonlSession.load(Path(tmp) / "s.jsonl")
             for i in range(4):
@@ -1674,11 +2424,446 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
             self.assertTrue(await agent.maybe_compact("manual", force=True))
             compact = session.latest_compact()
-            self.assertEqual(compact["summary"], "short repaired summary")
-            self.assertEqual(len(client.complete_messages), 2)
-            self.assertEqual(client.complete_messages[0][:-1], client.complete_messages[1][:-1])
-            self.assertIn("retry", client.complete_messages[1][-1]["content"].lower())
-            self.assertEqual(client.complete_tool_choices, ["none", "none"])
+            self.assertNotEqual(compact["summary"], "short repaired summary")
+            self.assertLessEqual(
+                len(compact["summary"].encode("utf-8")),
+                agent.compaction_summary_limit("manual"),
+            )
+            self.assertIn("truncated", compact["summary"])
+            self.assertEqual(len(client.complete_messages), 1)
+            self.assertEqual(client.complete_tool_choices, ["none"])
+
+    async def test_default_compactor_caps_generated_output_and_omits_uncached_tools_for_other_model(self):
+        class UnexpectedAdapter:
+            def __init__(self):
+                self.calls = 0
+
+            def is_available(self):
+                return True
+
+            async def compact(self, _request):
+                self.calls += 1
+                raise AssertionError("different-model compaction must stay portable")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session = JsonlSession.load(Path(tmp) / "s.jsonl")
+            for i in range(4):
+                session.append({"type": "user", "text": f"entry {i}"})
+            client = FakeClient(completion="bounded summary")
+            agent = Agent(
+                session=session,
+                client=client,
+                keep_last=1,
+                context_window=4_000,
+                compaction_model="compact-model",
+            )
+            adapter = UnexpectedAdapter()
+            agent.compaction_adapter = adapter
+            agent.add_tool("noop", lambda: None)
+
+            self.assertTrue(await agent.maybe_compact("manual", force=True))
+            self.assertEqual(adapter.calls, 0)
+            self.assertEqual(client.complete_tools, [[]])
+            self.assertEqual(client.complete_tool_choices, ["none"])
+            self.assertEqual(client.complete_output_limits, [1_112])
+            self.assertEqual(client.complete_retry_limits, [0])
+
+    async def test_client_native_method_names_are_not_implicitly_discovered(self):
+        class LegacyNamedClient(FakeClient):
+            def native_compaction_enabled(self):
+                raise AssertionError("legacy capability probe must not run")
+
+            def accepts_compaction_state(self, _state):
+                raise AssertionError("legacy checkpoint probe must not run")
+
+            async def compact_context(self, *_args, **_kwargs):
+                raise AssertionError("legacy native compaction must not run")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session = JsonlSession.load(Path(tmp) / "s.jsonl")
+            for index in range(4):
+                session.append({"type": "user", "text": f"entry {index}"})
+            client = LegacyNamedClient(completion="portable summary")
+            agent = Agent(session=session, client=client, keep_last=1)
+
+            self.assertIsNone(agent.compaction_adapter)
+            self.assertTrue(await agent.maybe_compact("manual", force=True))
+            self.assertEqual(len(client.complete_messages), 1)
+            self.assertNotIn("provider_state", session.latest_compact())
+
+    async def test_provider_adapter_failure_uses_bounded_text_fallback(self):
+        class FailingAdapter:
+            def __init__(self, client):
+                self.client = client
+                self.calls = 0
+
+            def is_available(self):
+                return True
+
+            async def compact(self, _request):
+                self.calls += 1
+                raise RuntimeError("native service unavailable")
+
+            def accepts_checkpoint(self, _state):
+                return False
+
+            def replay_message(self, _state):
+                raise AssertionError("no checkpoint should be replayed")
+
+            def is_checkpoint_rejection(self, _error):
+                return False
+
+        provider = Provider(
+            "test-failing-compaction",
+            "Test failing compaction",
+            FakeClient,
+            compaction_adapter_factory=FailingAdapter,
+        )
+        register_provider(provider)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                session = JsonlSession.load(Path(tmp) / "s.jsonl")
+                for index in range(4):
+                    session.append({"type": "user", "text": f"entry {index}"})
+                client = FakeClient(completion="portable summary")
+                agent = Agent(
+                    api=provider.id,
+                    session=session,
+                    client=client,
+                    keep_last=1,
+                )
+
+                self.assertTrue(await agent.maybe_compact("manual", force=True))
+                self.assertEqual(agent.compaction_adapter.calls, 1)
+                self.assertEqual(len(client.complete_messages), 1)
+                self.assertNotIn("provider_state", session.latest_compact())
+        finally:
+            unregister_provider(provider.id)
+
+    async def test_default_compactor_uses_native_checkpoint_without_text_generation(self):
+        class NativeClient(FakeClient):
+            def __init__(self):
+                super().__init__()
+                self.compact_messages: list[list[dict[str, Any]]] = []
+                self.compact_tools: list[list[dict[str, Any]] | None] = []
+                self.compact_reasons: list[str] = []
+                self.compact_models: list[str] = []
+
+        class NativeAdapter:
+            def __init__(self, client):
+                self.client = client
+
+            def is_available(self):
+                return True
+
+            def accepts_checkpoint(self, state):
+                return state.get("checkpoint_kind") == "test-opaque"
+
+            def replay_message(self, state):
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "provider_state": state,
+                }
+
+            def is_checkpoint_rejection(self, _error):
+                return False
+
+            async def compact(self, request):
+                self.client.compact_messages.append(request.messages)
+                self.client.compact_tools.append(request.tools)
+                self.client.compact_reasons.append(request.reason)
+                self.client.compact_models.append(request.model)
+                return ProviderCompactionResult(
+                    checkpoint={
+                        "checkpoint_kind": "test-opaque",
+                        "payload": "opaque-checkpoint",
+                    },
+                    method="test_native",
+                    usage={
+                        "input_tokens": 900,
+                        "output_tokens": 20,
+                        "total_tokens": 920,
+                    },
+                    latency_ms=7,
+                )
+
+        provider = Provider(
+            "test-native-compaction",
+            "Test native compaction",
+            NativeClient,
+            compaction_adapter_factory=NativeAdapter,
+        )
+        register_provider(provider)
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                session = JsonlSession.load(Path(tmp) / "s.jsonl")
+                session.append({"type": "user", "text": "original objective"})
+                session.append(
+                    {
+                        "type": "assistant",
+                        "text": "work so far",
+                        "provider_state": {
+                            "provider": "codex",
+                            "items": [
+                                {
+                                    "type": "reasoning",
+                                    "encrypted_content": "old-opaque-reasoning",
+                                }
+                            ],
+                        },
+                    }
+                )
+                session.append({"type": "user", "text": "latest instruction"})
+                client = NativeClient()
+                agent = Agent(
+                    api=provider.id,
+                    session=session,
+                    client=client,
+                    keep_last=1,
+                )
+                expected_context = agent.build_context()
+                expected_tools = agent.tool_schemas()
+
+                self.assertTrue(await agent.maybe_compact("manual", force=True))
+                compact = session.latest_compact()
+                self.assertEqual(client.compact_messages, [expected_context])
+                self.assertEqual(client.compact_tools, [expected_tools])
+                self.assertEqual(client.compact_reasons, ["manual"])
+                self.assertEqual(client.compact_models, [agent.model])
+                self.assertEqual(client.complete_messages, [])
+                self.assertEqual(compact["method"], "test_native")
+                self.assertEqual(compact["first_kept"], 2)
+                self.assertEqual(compact["usage"]["output_tokens"], 20)
+                self.assertEqual(compact["latency_ms"], 7)
+                self.assertEqual(
+                    [entry["text"] for entry in session.active_entries()],
+                    ["latest instruction"],
+                )
+                self.assertIn("original objective", compact["summary"])
+                self.assertNotIn("old-opaque-reasoning", compact["summary"])
+
+                context = agent.build_context()
+                self.assertEqual(
+                    [message["role"] for message in context],
+                    ["system", "user", "assistant"],
+                )
+                self.assertEqual(context[1]["content"], "latest instruction")
+                self.assertEqual(
+                    context[2]["provider_state"]["payload"],
+                    "opaque-checkpoint",
+                )
+                self.assertNotIn("<miki-memory>", json.dumps(context, ensure_ascii=False))
+
+                reloaded = JsonlSession.load(session.path)
+                reloaded.append({"type": "assistant", "text": "post-checkpoint answer"})
+                reloaded.append({"type": "user", "text": "second turn"})
+                reloaded_context = Agent(
+                    api=provider.id,
+                    session=reloaded,
+                    client=client,
+                ).build_context()
+                self.assertEqual(
+                    [message["role"] for message in reloaded_context],
+                    ["system", "user", "assistant", "assistant", "user"],
+                )
+                self.assertEqual(reloaded_context[1]["content"], "latest instruction")
+                self.assertEqual(
+                    reloaded_context[2]["provider_state"]["checkpoint_kind"],
+                    "test-opaque",
+                )
+                self.assertEqual(reloaded_context[3]["content"], "post-checkpoint answer")
+                self.assertEqual(reloaded_context[4]["content"], "second turn")
+        finally:
+            unregister_provider(provider.id)
+
+    async def test_invalid_native_checkpoint_retries_once_from_portable_summary(self):
+        class RejectedCheckpoint(RuntimeError):
+            pass
+
+        class RejectingCheckpointClient(FakeClient):
+            def __init__(self):
+                super().__init__()
+                self.checkpoint_available = True
+
+            async def stream_chat(self, messages, tools=None, model=None, tool_choice=None):
+                del tools, model, tool_choice
+                self.stream_messages.append(messages)
+                if self.checkpoint_available:
+                    self.checkpoint_available = False
+                    raise RejectedCheckpoint("invalid compaction checkpoint")
+                yield {"choices": [{"delta": {"content": "recovered"}}]}
+
+        class RejectingAdapter:
+            def __init__(self, client):
+                self.client = client
+                self.classifier_calls = 0
+
+            def is_available(self):
+                return True
+
+            async def compact(self, _request):
+                return None
+
+            def accepts_checkpoint(self, state):
+                return (
+                    self.client.checkpoint_available
+                    and state.get("checkpoint_kind") == "test-rejected"
+                )
+
+            def replay_message(self, state):
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "provider_state": state,
+                }
+
+            def is_checkpoint_rejection(self, error):
+                self.classifier_calls += 1
+                return isinstance(error, RejectedCheckpoint)
+
+        provider = Provider(
+            "test-rejected-checkpoint",
+            "Test rejected checkpoint",
+            RejectingCheckpointClient,
+            compaction_adapter_factory=RejectingAdapter,
+        )
+        register_provider(provider)
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                session = JsonlSession.load(Path(tmp) / "s.jsonl")
+                session.append({"type": "user", "text": "retained request"})
+                session.append(
+                    {
+                        "type": "compact",
+                        "first_kept": 0,
+                        "summary": "portable memory",
+                        "provider_state": {
+                            "checkpoint_kind": "test-rejected",
+                            "payload": "expired",
+                        },
+                    }
+                )
+                client = RejectingCheckpointClient()
+                agent = Agent(
+                    api=provider.id,
+                    session=session,
+                    client=client,
+                    context_window=16_000,
+                )
+
+                self.assertEqual(await agent.run("new request"), "recovered")
+                self.assertEqual(len(client.stream_messages), 2)
+                self.assertEqual(agent.compaction_adapter.classifier_calls, 1)
+                self.assertEqual(
+                    [message["role"] for message in client.stream_messages[0]],
+                    ["system", "user", "assistant", "user"],
+                )
+                self.assertEqual(
+                    client.stream_messages[0][1]["content"], "retained request"
+                )
+                self.assertIn("provider_state", client.stream_messages[0][2])
+                self.assertEqual(client.stream_messages[0][3]["content"], "new request")
+                self.assertEqual(
+                    [message["role"] for message in client.stream_messages[1]],
+                    ["system", "user", "user", "user"],
+                )
+                retry_json = json.dumps(client.stream_messages[1], ensure_ascii=False)
+                self.assertNotIn("provider_state", retry_json)
+                self.assertIn("<miki-memory>", retry_json)
+                self.assertIn("portable memory", retry_json)
+        finally:
+            unregister_provider(provider.id)
+
+    async def test_overflow_native_compaction_trims_tool_output_copy_only(self):
+        class NativeClient(FakeClient):
+            def __init__(self):
+                super().__init__()
+                self.compact_messages: list[list[dict[str, Any]]] = []
+
+        class NativeAdapter:
+            def __init__(self, client):
+                self.client = client
+
+            def is_available(self):
+                return True
+
+            def accepts_checkpoint(self, _state):
+                return True
+
+            def replay_message(self, state):
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "provider_state": state,
+                }
+
+            def is_checkpoint_rejection(self, _error):
+                return False
+
+            async def compact(self, request):
+                self.client.compact_messages.append(request.messages)
+                return ProviderCompactionResult(
+                    checkpoint={"checkpoint_kind": "overflow-test"}
+                )
+
+        provider = Provider(
+            "test-overflow-compaction",
+            "Test overflow compaction",
+            NativeClient,
+            compaction_adapter_factory=NativeAdapter,
+        )
+        register_provider(provider)
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                long_result = "begin-" + ("x" * 20_000) + "-end"
+                session = JsonlSession.load(Path(tmp) / "s.jsonl")
+                session.append({"type": "user", "text": "do work"})
+                session.append(
+                    {
+                        "type": "assistant",
+                        "text": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "sh", "arguments": "{}"},
+                            }
+                        ],
+                    }
+                )
+                session.append(
+                    {
+                        "type": "tool",
+                        "tool_call_id": "call_1",
+                        "name": "sh",
+                        "args": {},
+                        "result": long_result,
+                    }
+                )
+                session.append({"type": "user", "text": "continue"})
+                client = NativeClient()
+                agent = Agent(
+                    api=provider.id,
+                    session=session,
+                    client=client,
+                    context_window=1_000,
+                    keep_last=1,
+                )
+
+                self.assertTrue(await agent.maybe_compact("overflow", force=True))
+                request_json = json.dumps(client.compact_messages[0], ensure_ascii=False)
+                self.assertIn("tool output trimmed for overflow compaction", request_json)
+                self.assertNotIn("x" * 5_000, request_json)
+                stored_tool = next(
+                    entry for entry in session.entries() if entry.get("type") == "tool"
+                )
+                self.assertEqual(stored_tool["result"], long_result)
+        finally:
+            unregister_provider(provider.id)
 
     async def test_custom_compactor_summary_is_truncated_to_context_budget(self):
         with tempfile.TemporaryDirectory() as tmp:

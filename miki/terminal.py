@@ -25,7 +25,9 @@ COLOR_COMPACT_PROMPT = "38;5;244"
 COLOR_COMPACT_TEXT = "38;5;229"
 COLOR_STDERR = "31"
 SHELL_COMMAND_KEYS = {"command"}
-CONTEXT_PREFIX = "Additional Code extension context for the next assistant response. Do not answer this note directly."
+CONTEXT_PREFIX = "Apply the following guidance to the current request. Do not mention this guidance in the response."
+LEGACY_CONTEXT_PREFIX = "Additional Code extension context for the next assistant response. Do not answer this note directly."
+CONTEXT_PREFIXES = (CONTEXT_PREFIX, LEGACY_CONTEXT_PREFIX)
 TOOL_KEY_LINE_RE = re.compile(r"^(\s*(?:-\s*)?[A-Za-z_][A-Za-z0-9_-]*:)(?: (.*))?$")
 
 
@@ -303,8 +305,10 @@ def context_injections(before: list[dict[str, Any]], after: list[dict[str, Any]]
 
 def _context_title_body(text: str) -> tuple[str, str]:
     stripped = text.strip()
-    if stripped.startswith(CONTEXT_PREFIX):
-        stripped = stripped[len(CONTEXT_PREFIX) :].strip()
+    for prefix in CONTEXT_PREFIXES:
+        if stripped.startswith(prefix):
+            stripped = stripped[len(prefix) :].strip()
+            break
     if stripped.startswith("## "):
         first, _, rest = stripped.partition("\n")
         return first[3:].strip(), rest.strip()
@@ -347,6 +351,7 @@ class TerminalReporter:
             on_compaction_text=self.compaction_text,
             on_compaction_end=self.compaction_end,
             on_hook=self.hook_event if show_hooks else None,
+            on_notification=self.notification,
         )
 
     def c(self, text: str, code: str) -> str:
@@ -408,6 +413,13 @@ class TerminalReporter:
             parts = [part for part in (reason, kind) if part]
             suffix = f" ({'/'.join(parts)})"
         print(self.c(f"hook {target}.{phase}{suffix}: {hook}", COLOR_HOOK), flush=True)
+        self.needs_gap = True
+
+    async def notification(self, event: dict[str, Any]) -> None:
+        self._open_block()
+        hook = str(event.get("hook") or "extension")
+        print(self.c(f"extension notification · {hook}", COLOR_HOOK), flush=True)
+        print(str(event.get("text") or ""), flush=True)
         self.needs_gap = True
 
     async def synthetic_user(self, entry: dict[str, Any]) -> None:

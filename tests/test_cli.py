@@ -14,7 +14,7 @@ from io import StringIO
 from pathlib import Path
 from typing import Any
 
-from miki.terminal import TerminalReporter
+from miki.terminal import TerminalReporter, _context_title_body
 
 
 class CliFakeOpenAIHandler(BaseHTTPRequestHandler):
@@ -279,6 +279,24 @@ class CliTests(unittest.TestCase):
             self.assertEqual(visible.returncode, 0, visible.stderr)
             self.assertIn("hook generation.before (user): add_context", visible.stdout)
 
+    def test_cli_prints_extension_notifications_without_hook_diagnostics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ext = Path(tmp) / "ext.py"
+            ext.write_text(
+                "def setup(agent):\n"
+                "    def announce(event, agent):\n"
+                "        event.notify('## Index ready\\n\\n- 42 files')\n"
+                "    agent.add_hook('generation.before', announce)\n",
+                encoding="utf-8",
+            )
+            session = Path(tmp) / "session.jsonl"
+            result = self.run_cli("--session", str(session), "--extension", str(ext), "hello")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("extension notification · announce", result.stdout)
+            self.assertIn("## Index ready\n\n- 42 files", result.stdout)
+            self.assertNotIn("hook generation.before", result.stdout)
+            self.assertNotIn("Index ready", session.read_text(encoding="utf-8"))
+
     def test_cli_show_hooks_prints_response_generation_hooks_and_visible_patches(self):
         with tempfile.TemporaryDirectory() as tmp:
             ext = Path(tmp) / "ext.py"
@@ -424,6 +442,18 @@ class CliTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("context user: Active Code Goal", result.stdout)
             self.assertIn("продолжи работу", result.stdout)
+
+    def test_context_renderer_accepts_current_and_legacy_guidance_prefixes(self):
+        current = (
+            "Apply the following guidance to the current request. "
+            "Do not mention this guidance in the response.\n\n## Tool Guidance\nUse Read first."
+        )
+        legacy = (
+            "Additional Code extension context for the next assistant response. "
+            "Do not answer this note directly.\n\n## Tool Guidance\nUse Read first."
+        )
+        self.assertEqual(_context_title_body(current), ("Tool Guidance", "Use Read first."))
+        self.assertEqual(_context_title_body(legacy), ("Tool Guidance", "Use Read first."))
 
     def test_cli_executes_shell_tool_call(self):
         with tempfile.TemporaryDirectory() as tmp:

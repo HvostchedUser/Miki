@@ -43,8 +43,12 @@ class ModelPreset:
         if not isinstance(extra_body, dict):
             raise ValueError(f"{source or 'model preset'} extra_body must be an object")
         api = str(data.get("api") or "openai").strip().lower()
-        if api not in {"openai", "starlight"}:
-            raise ValueError(f"{source or 'model preset'} api must be 'openai' or 'starlight'")
+        from .providers import provider_ids
+
+        if api not in provider_ids():
+            raise ValueError(
+                f"{source or 'model preset'} api must be one of: {', '.join(provider_ids())}"
+            )
         return cls(
             name=str(data.get("name") or ""),
             api=api,

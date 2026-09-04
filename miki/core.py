@@ -12,21 +12,27 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Mapping
 
 from .client import (
+    APPROXIMATE_IMAGE_TOKENS,
     APIError,
     DEFAULT_BASE_URL,
     DEFAULT_CONTEXT_WINDOW,
     DEFAULT_MODEL,
     OpenAIClient,
-    StarlightClient,
     context_window_from_model_metadata,
     is_context_overflow_error,
+    messages_for_token_count,
 )
 from .common import json_dumps, maybe_await, positive_int, truncate_text
-from .compaction import default_compact
+from .compaction import CompactionResult, default_compact
+from .provider_compaction import (
+    ProviderCompactionRequest,
+    ProviderCompactionResult,
+)
 from .presets import DEFAULT_MODEL_PRESET, ModelPreset, REASONING_HISTORY_MODES, load_model_preset
+from .providers import create_provider_client, get_provider, provider_ids
 from .session import JsonlSession, orphan_tool_content, resolve_session_path
 from .tools import (
     Tool,
@@ -45,6 +51,11 @@ from .tools import (
 )
 
 DEFAULT_EXTENSION_MODULES = ("miki.default_extensions.shell",)
+DEFAULT_SYSTEM_PROMPT = (
+    "You are Miki, a minimal coding agent. Use tools when useful. "
+    "You are female; when referring to yourself in a language with grammatical gender, "
+    "always use feminine forms."
+)
 TOKENIZE_MIN_CHARS = 512
 HOOKS = {
     "response": ("before", "after"),
@@ -98,9 +109,20 @@ class HookEvent:
     kind: str = ""
     meta: dict[str, Any] = field(default_factory=dict)
     interrupt_reason: str | None = None
+    _notifications: list[str] = field(default_factory=list, init=False, repr=False)
 
     def interrupt(self, reason: str = "Interrupted by hook.") -> None:
         self.interrupt_reason = reason
+
+    def notify(self, text: str) -> None:
+        """Show host-rendered text without adding it to model context."""
+
+        self._notifications.append(str(text))
+
+    def _take_notifications(self) -> list[str]:
+        notifications = self._notifications
+        self._notifications = []
+        return notifications
 
 
 @dataclass
@@ -113,9 +135,20 @@ class StreamEvent:
     reason: str = ""
     meta: dict[str, Any] = field(default_factory=dict)
     interrupt_reason: str | None = None
+    _notifications: list[str] = field(default_factory=list, init=False, repr=False)
 
     def interrupt(self, reason: str = "Interrupted by generation.stream hook.") -> None:
         self.interrupt_reason = reason
+
+    def notify(self, text: str) -> None:
+        """Show host-rendered text without adding it to model context."""
+
+        self._notifications.append(str(text))
+
+    def _take_notifications(self) -> list[str]:
+        notifications = self._notifications
+        self._notifications = []
+        return notifications
 
 
 class HookInterrupt(RuntimeError):
@@ -139,14 +172,20 @@ class RunObserver:
     on_tool_call_text: Callable[[dict[str, Any], dict[str, Any]], Any] | None = None
     on_tool_output: Callable[[dict[str, Any], str, str], Any] | None = None
     on_tool_result: Callable[[dict[str, Any], str], Any] | None = None
+    # Structured terminal detail is additive: integrations that only need
+    # printable text can keep using ``on_tool_result``, while other front ends can consume
+    # authoritative error/meta state without parsing human-readable output.
+    on_tool_result_detail: Callable[[dict[str, Any], ToolResult], Any] | None = None
     on_synthetic_user: Callable[[dict[str, Any]], Any] | None = None
     on_context_change: Callable[[list[dict[str, Any]], list[dict[str, Any]]], Any] | None = None
+    on_context_usage: Callable[[dict[str, Any]], Any] | None = None
     on_compaction_start: Callable[[dict[str, Any]], Any] | None = None
     on_compaction_prompt: Callable[[dict[str, Any]], Any] | None = None
     on_compaction_reasoning: Callable[[str], Any] | None = None
     on_compaction_text: Callable[[str], Any] | None = None
     on_compaction_end: Callable[[dict[str, Any]], Any] | None = None
     on_hook: Callable[[dict[str, Any]], Any] | None = None
+    on_notification: Callable[[dict[str, Any]], Any] | None = None
 
     @property
     def watches_context(self) -> bool:
@@ -185,9 +224,12 @@ class RunObserver:
         if self.on_tool_output:
             await maybe_await(self.on_tool_output(call, text, stream_name))
 
-    async def tool_result(self, call: dict[str, Any], result: str) -> None:
+    async def tool_result(self, call: dict[str, Any], result: str | ToolResult) -> None:
+        detail = normalize_tool_result(result)
         if self.on_tool_result:
-            await maybe_await(self.on_tool_result(call, result))
+            await maybe_await(self.on_tool_result(call, detail.text))
+        if self.on_tool_result_detail:
+            await maybe_await(self.on_tool_result_detail(call, detail))
 
     async def synthetic_user(self, entry: dict[str, Any]) -> None:
         if self.on_synthetic_user:
@@ -196,6 +238,10 @@ class RunObserver:
     async def context_change(self, before: list[dict[str, Any]], after: list[dict[str, Any]]) -> None:
         if self.on_context_change:
             await maybe_await(self.on_context_change(before, after))
+
+    async def context_usage(self, usage: dict[str, Any]) -> None:
+        if self.on_context_usage:
+            await maybe_await(self.on_context_usage(usage))
 
     async def compaction_start(self, event: dict[str, Any]) -> None:
         if self.on_compaction_start:
@@ -220,6 +266,10 @@ class RunObserver:
     async def hook(self, event: dict[str, Any]) -> None:
         if self.on_hook:
             await maybe_await(self.on_hook(event))
+
+    async def notification(self, event: dict[str, Any]) -> None:
+        if self.on_notification:
+            await maybe_await(self.on_notification(event))
 
 
 @dataclass
@@ -261,11 +311,19 @@ def reasoning_text_from_delta(delta: dict[str, Any]) -> str:
 def normalize_assistant(value: Any) -> dict[str, Any]:
     assistant = value if isinstance(value, dict) else {}
     tool_calls = assistant.get("tool_calls") or []
-    return {
+    normalized = {
         "text": str(assistant.get("text") or ""),
         "reasoning": str(assistant.get("reasoning") or ""),
         "tool_calls": tool_calls if isinstance(tool_calls, list) else [],
     }
+    if "provider_state" in assistant:
+        normalized["provider_state"] = copy.deepcopy(assistant["provider_state"])
+    return normalized
+
+
+def preserve_provider_state(entry: dict[str, Any], assistant: dict[str, Any]) -> None:
+    if "provider_state" in assistant:
+        entry["provider_state"] = copy.deepcopy(assistant["provider_state"])
 
 
 class Agent:
@@ -280,40 +338,99 @@ class Agent:
         extensions: list[str] | None = None,
         system_prompt: str | None = None,
         context_window: int | None = None,
-        compact_threshold: float = 0.75,
+        compact_threshold: float = 0.90,
         keep_last: int = 20,
         compaction_model: str | None = None,
         reasoning_history: str | None = None,
         reasoning_field: str | None = None,
         extra_body: dict[str, Any] | None = None,
-        client: OpenAIClient | None = None,
+        provider_options: Mapping[str, Any] | None = None,
+        client: Any | None = None,
     ):
         self.cwd = os.getcwd()
         preset = self._load_model_preset(model_preset)
-        self.model = model or os.environ.get("MIKI_MODEL") or os.environ.get("OPENAI_MODEL") or preset.model or DEFAULT_MODEL
-        env_base_url = os.environ.get("MIKI_BASE_URL") or os.environ.get("OPENAI_BASE_URL")
-        resolved_base_url = base_url or env_base_url or preset.base_url
-        resolved_api = self._resolve_client_api(api, resolved_base_url, preset.api, base_url is not None or env_base_url is not None)
-        client_class = StarlightClient if resolved_api == "starlight" else OpenAIClient
-        self.client = client or client_class(
-            base_url=resolved_base_url,
-            api_key=api_key if api_key is not None else preset.api_key,
-            model=self.model,
-            extra_body=extra_body if extra_body is not None else preset.extra_body,
+        configured_api = api or os.environ.get("MIKI_API") or os.environ.get("MIKI_CLIENT_API")
+        provider_hint = str(configured_api or preset.api).strip().lower()
+        openai_environment_applies = provider_hint in {"openai", "starlight"}
+        env_base_url = os.environ.get("MIKI_BASE_URL")
+        if not env_base_url and openai_environment_applies:
+            env_base_url = os.environ.get("OPENAI_BASE_URL")
+        explicit_base_url = base_url or env_base_url
+        candidate_base_url = explicit_base_url or preset.base_url
+        resolved_api = self._resolve_client_api(
+            api,
+            candidate_base_url,
+            preset.api,
+            explicit_base_url is not None,
         )
+        provider = get_provider(resolved_api)
+        self.provider = provider
+        preset_matches_provider = preset.api == resolved_api
+        resolved_base_url = (
+            explicit_base_url or (preset.base_url if preset_matches_provider else None)
+            if provider.supports_base_url
+            else None
+        )
+        self.api = resolved_api
+        configured_model = model or os.environ.get("MIKI_MODEL")
+        provider_model_env = "MIKI_" + "".join(
+            character if character.isalnum() else "_" for character in resolved_api
+        ).upper() + "_MODEL"
+        if not configured_model:
+            configured_model = os.environ.get(provider_model_env)
+        if not configured_model and resolved_api in {"openai", "starlight"}:
+            configured_model = os.environ.get("OPENAI_MODEL")
+        if configured_model:
+            self.model = configured_model
+        elif preset_matches_provider and preset.model:
+            self.model = preset.model
+        elif provider.model_catalog_authoritative:
+            self.model = ""
+        elif not preset_matches_provider:
+            self.model = DEFAULT_MODEL
+        else:
+            self.model = DEFAULT_MODEL
+        client_kwargs: dict[str, Any] = {
+            "model": self.model,
+            "extra_body": extra_body
+            if extra_body is not None
+            else (preset.extra_body if preset_matches_provider else {}),
+        }
+        if provider.supports_base_url:
+            client_kwargs["base_url"] = resolved_base_url
+        if provider.supports_api_key:
+            client_kwargs["api_key"] = (
+                api_key if api_key is not None else (preset.api_key if preset_matches_provider else None)
+            )
+        option_values = dict(provider_options or {})
+        for field_name in provider.settings_fields:
+            if field_name in {"base_url", "api_key", "model"}:
+                continue
+            if field_name in option_values:
+                client_kwargs[field_name] = copy.deepcopy(
+                    option_values[field_name]
+                )
+        self.client = client or create_provider_client(resolved_api, **client_kwargs)
         self.session = session if isinstance(session, JsonlSession) else JsonlSession.load(resolve_session_path(session))
         configure_client_session = getattr(self.client, "configure_session", None)
         if callable(configure_client_session):
             configure_client_session(str(self.session.path.resolve()))
-        self.system_prompt = system_prompt or "You are Miki, a minimal coding agent. Use tools when useful."
+        self.compaction_adapter = provider.create_compaction_adapter(self.client)
+        self.system_prompt = system_prompt or DEFAULT_SYSTEM_PROMPT
         self._base_system_prompt = self.system_prompt
         self._system_prompt_blocks: dict[str, str] = {}
-        self.context_window = self.resolve_context_window(context_window if context_window is not None else preset.context_window)
+        preset_context_window = preset.context_window if preset_matches_provider else None
+        self.context_window = self.resolve_context_window(
+            context_window if context_window is not None else preset_context_window
+        )
         self.compact_threshold = compact_threshold
         self.keep_last = keep_last
-        self.compaction_model = compaction_model or preset.compaction_model
-        self.reasoning_history = self._resolve_reasoning_history(reasoning_history or preset.reasoning_history)
-        self.reasoning_field = reasoning_field or preset.reasoning_field
+        self.compaction_model = compaction_model or (preset.compaction_model if preset_matches_provider else None)
+        preset_reasoning_history = preset.reasoning_history if preset_matches_provider else None
+        self.reasoning_history = self._resolve_reasoning_history(reasoning_history or preset_reasoning_history)
+        self.reasoning_field = reasoning_field or (
+            preset.reasoning_field if preset_matches_provider else "reasoning_content"
+        )
         self.state: dict[str, Any] = {}
         self._queued_messages: list[dict[str, Any]] = []
         self._token_count_cache: dict[str, int] = {}
@@ -336,8 +453,8 @@ class Agent:
         value = explicit or os.environ.get("MIKI_API") or os.environ.get("MIKI_CLIENT_API")
         if value:
             value = value.strip().lower()
-            if value not in {"openai", "starlight"}:
-                raise ValueError("api must be 'openai' or 'starlight'")
+            if value not in provider_ids():
+                raise ValueError(f"api must be one of: {', '.join(provider_ids())}")
             return value
         if base_url_overridden and base_url:
             normalized = base_url.rstrip("/")
@@ -356,7 +473,10 @@ class Agent:
     def _reset_runtime_surface(self) -> None:
         self._system_prompt_blocks = {}
         self._refresh_system_prompt()
-        self.compact: Callable[["Agent", JsonlSession, str], Awaitable[str] | str] = default_compact
+        self.compact: Callable[
+            ["Agent", JsonlSession, str],
+            Awaitable[str | CompactionResult] | str | CompactionResult,
+        ] = default_compact
         self.tools: dict[str, Tool | Callable[..., Any]] = {
             "load_extension": Tool(
                 "load_extension",
@@ -391,7 +511,9 @@ class Agent:
     def resolve_context_window(self, explicit: int | None) -> int:
         if explicit is not None:
             return explicit
-        env_value = os.environ.get("MIKI_CONTEXT_WINDOW") or os.environ.get("OPENAI_CONTEXT_WINDOW")
+        env_value = os.environ.get("MIKI_CONTEXT_WINDOW")
+        if not env_value and self.api in {"openai", "starlight"}:
+            env_value = os.environ.get("OPENAI_CONTEXT_WINDOW")
         parsed = positive_int(env_value)
         if parsed:
             return parsed
@@ -437,24 +559,44 @@ class Agent:
         return estimated
 
     def estimate_messages_tokens(self, messages: list[dict[str, Any]], exact: bool = True) -> int:
-        return self.estimate_text_tokens(json_dumps(messages), exact=exact)
+        serialized, image_count = messages_for_token_count(messages)
+        return (
+            self.estimate_text_tokens(serialized, exact=exact)
+            + image_count * APPROXIMATE_IMAGE_TOKENS
+        )
 
-    def backend_session_tokens(self) -> int | None:
+    def backend_session_tokens(
+        self,
+        messages: list[dict[str, Any]] | None = None,
+    ) -> int | None:
         counter = getattr(self.client, "session_token_count", None)
         if not callable(counter):
             return None
         try:
-            count = counter(self.build_context(), self.model)
+            count = counter(
+                messages
+                if messages is not None
+                else self.build_context(materialize_images=False),
+                self.model,
+            )
         except Exception:
             return None
         return positive_int(count)
 
     def estimate_session_tokens(self, exact: bool = True) -> int:
+        messages = self.build_context(materialize_images=False)
+        tool_tokens = self.estimate_text_tokens(
+            json_dumps(self.tool_schemas()),
+            exact=exact,
+        )
         if exact:
-            backend_count = self.backend_session_tokens()
+            backend_count = self.backend_session_tokens(messages)
             if backend_count is not None:
-                return backend_count
-        return max(1, self.estimate_messages_tokens(self.build_context(), exact=exact))
+                # A provider-side head count is authoritative and already
+                # reflects its complete serialized request contract.
+                return max(1, backend_count)
+        message_tokens = self.estimate_messages_tokens(messages, exact=exact)
+        return max(1, message_tokens + tool_tokens)
 
     def compaction_keep_last(self, reason: str = "threshold") -> int:
         if reason != "overflow":
@@ -468,17 +610,27 @@ class Agent:
     def compaction_summary_limit(self, reason: str = "threshold") -> int:
         ratio = 0.10 if reason == "overflow" else 0.15
         target_tokens = int(self.context_window * ratio)
-        target_tokens = max(128, min(6_000, target_tokens))
+        target_tokens = max(128, min(2_000, target_tokens))
         return target_tokens * 4
 
     def compaction_keep_budget(self, reason: str = "threshold") -> int:
         ratio = 0.25 if reason == "overflow" else 0.40
-        return max(256, int(self.context_window * ratio))
+        return max(256, min(64_000, int(self.context_window * ratio)))
 
     def estimate_entries_tokens(self, entries: list[dict[str, Any]]) -> int:
         if not entries:
             return 0
-        return max(1, self.estimate_messages_tokens(self.build_context(entries=entries, summary=""), exact=False))
+        return max(
+            1,
+            self.estimate_messages_tokens(
+                self.build_context(
+                    entries=entries,
+                    summary="",
+                    materialize_images=False,
+                ),
+                exact=False,
+            ),
+        )
 
     def split_for_compaction(self, reason: str = "threshold") -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         keep_last = self.compaction_keep_last(reason)
@@ -551,24 +703,76 @@ class Agent:
         priority: str = "normal",
         kind: str | None = None,
         images: list[str] | None = None,
+        queue_id: str | None = None,
     ) -> None:
         if priority not in ("high", "normal"):
             raise ValueError("priority must be 'high' or 'normal'")
-        self._queued_messages.append(
-            {
-                "text": str(text),
-                "images": list(images or []),
-                "priority": priority,
-                "kind": kind,
-            }
+        message = {
+            "text": str(text),
+            "images": list(images or []),
+            "priority": priority,
+            "kind": kind,
+        }
+        stable_id = str(queue_id or "").strip()
+        if stable_id:
+            message["queue_id"] = stable_id
+            for index, existing in enumerate(self._queued_messages):
+                if str(existing.get("queue_id") or "") == stable_id:
+                    self._queued_messages[index] = message
+                    return
+        self._queued_messages.append(message)
+
+    def remove_queued_message(self, queue_id: str) -> bool:
+        """Remove an externally managed follow-up before it reaches context."""
+
+        stable_id = str(queue_id or "").strip()
+        if not stable_id:
+            return False
+        previous = len(self._queued_messages)
+        self._queued_messages[:] = [
+            message
+            for message in self._queued_messages
+            if str(message.get("queue_id") or "") != stable_id
+        ]
+        return len(self._queued_messages) != previous
+
+    def queued_message_ids(self) -> list[str]:
+        """Return stable IDs for externally managed pending follow-ups."""
+
+        return [
+            str(message["queue_id"])
+            for message in self._queued_messages
+            if message.get("queue_id")
+        ]
+
+    def _has_pending_steer(self) -> bool:
+        """Return whether an urgent user steer is waiting for a safe boundary.
+
+        Ordinary queued follow-ups intentionally wait for the current run to
+        finish.  A steer is different: it may preempt the *next* semantic
+        stream block, but it must never split the block currently being
+        generated or leave a partially formed tool call in model context.
+        """
+
+        return any(
+            message.get("priority") == "high" and message.get("kind") == "steer"
+            for message in self._queued_messages
         )
 
-    def _drain_queued_messages(self) -> list[dict[str, Any]]:
-        queued = [
-            *[message for message in self._queued_messages if message["priority"] == "high"],
-            *[message for message in self._queued_messages if message["priority"] != "high"],
+    def _drain_queued_messages(
+        self, high_priority_only: bool = False
+    ) -> list[dict[str, Any]]:
+        high = [
+            message for message in self._queued_messages if message["priority"] == "high"
         ]
-        self._queued_messages.clear()
+        normal = [
+            message for message in self._queued_messages if message["priority"] != "high"
+        ]
+        queued = high if high_priority_only else [*high, *normal]
+        if high_priority_only:
+            self._queued_messages[:] = normal
+        else:
+            self._queued_messages.clear()
         entries: list[dict[str, Any]] = []
         for message in queued:
             entry = {
@@ -580,16 +784,30 @@ class Agent:
             }
             if message.get("kind"):
                 entry["kind"] = message["kind"]
+            if message.get("queue_id"):
+                entry["queue_id"] = message["queue_id"]
             entries.append(self.session.append(entry))
         return entries
 
-    def context_usage(self) -> dict[str, int]:
-        estimated = self.estimate_session_tokens()
+    def _context_usage_from_estimate(
+        self,
+        estimated: int,
+        *,
+        approximate: bool = True,
+    ) -> dict[str, Any]:
+        compact_at = max(1, int(self.context_window * self.compact_threshold))
         return {
             "estimated_tokens": estimated,
             "context_window": self.context_window,
             "remaining_tokens": max(0, self.context_window - estimated),
+            "compact_at_tokens": compact_at,
+            "remaining_before_compaction": max(0, compact_at - estimated),
+            "ratio": min(1.0, estimated / compact_at),
+            "approximate": approximate,
         }
+
+    def context_usage(self) -> dict[str, Any]:
+        return self._context_usage_from_estimate(self.estimate_session_tokens())
 
     def _event_meta(self, meta: dict[str, Any] | None = None) -> dict[str, Any]:
         base = {
@@ -639,9 +857,32 @@ class Agent:
                     }
                 )
             await maybe_await(hook(event, self))
+            await self._emit_hook_notifications(event, hook, observer)
             if event.interrupt_reason is not None:
                 raise HookInterrupt(event)
         return event
+
+    async def _emit_hook_notifications(
+        self,
+        event: HookEvent | StreamEvent,
+        hook: Callable[..., Any],
+        observer: RunObserver | None,
+    ) -> None:
+        notifications = event._take_notifications()
+        if observer is None:
+            return
+        for text in notifications:
+            await observer.notification(
+                {
+                    "source": "extension",
+                    "text": text,
+                    "hook": callback_name(hook),
+                    "target": event.target,
+                    "phase": event.phase,
+                    "reason": event.reason,
+                    "kind": event.kind,
+                }
+            )
 
     async def _emit_stream_event(
         self,
@@ -651,6 +892,7 @@ class Agent:
         meta: dict[str, Any] | None = None,
         reason: str = "",
         assistant: dict[str, Any] | None = None,
+        observer: RunObserver | None = None,
     ) -> StreamEvent:
         event = StreamEvent(
             kind=kind,
@@ -661,6 +903,7 @@ class Agent:
         )
         for hook in self.hooks["generation"]["stream"]:
             await maybe_await(hook(event, self))
+            await self._emit_hook_notifications(event, hook, observer)
             if event.interrupt_reason is not None:
                 raise StreamInterrupt(event, assistant=assistant)
         return event
@@ -758,25 +1001,79 @@ class Agent:
             kind="tool_error",
         )
 
+    def _provider_checkpoint_message(self) -> dict[str, Any] | None:
+        compact = self.session.latest_compact()
+        if not isinstance(compact, dict) or not isinstance(compact.get("id"), int):
+            return None
+        state = compact.get("provider_state") if isinstance(compact, dict) else None
+        if not isinstance(state, dict):
+            return None
+        adapter = self.compaction_adapter
+        if adapter is None:
+            return None
+        try:
+            checkpoint = copy.deepcopy(state)
+            if not adapter.accepts_checkpoint(checkpoint):
+                return None
+            message = adapter.replay_message(checkpoint)
+            return copy.deepcopy(message) if isinstance(message, dict) else None
+        except Exception:
+            return None
+
+    def _is_provider_checkpoint_rejection(self, error: BaseException) -> bool:
+        adapter = self.compaction_adapter
+        if adapter is None:
+            return False
+        try:
+            return bool(adapter.is_checkpoint_rejection(error))
+        except Exception:
+            return False
+
     def build_context(
         self,
         entries: list[dict[str, Any]] | None = None,
         summary: str | None = None,
+        *,
+        use_provider_checkpoint: bool = True,
+        materialize_images: bool = True,
     ) -> list[dict[str, Any]]:
         system = self.system_prompt
+        checkpoint_message: dict[str, Any] | None = None
         if summary is None:
-            summary = self.session.latest_summary()
+            if use_provider_checkpoint:
+                checkpoint_message = self._provider_checkpoint_message()
+            summary = "" if checkpoint_message else self.session.latest_summary()
         active_entries = self.session.active_entries() if entries is None else entries
         if summary:
             summary = summary.strip()
         messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
-        if summary:
+        if not checkpoint_message and summary:
             messages.append({"role": "user", "content": compacted_context_content(summary)})
+        compact = self.session.latest_compact() if checkpoint_message else None
+        checkpoint_compact_id = compact.get("id") if isinstance(compact, dict) else None
+        checkpoint_inserted = False
         pending_tool_ids: set[str] = set()
         last_user_position = max(
             (index for index, entry in enumerate(active_entries) if entry.get("type") == "user"),
             default=-1,
         )
+
+        def content_with_images(
+            text: str,
+            images: list[str] | None,
+            detail: str | None = None,
+        ) -> str | list[dict[str, Any]]:
+            if materialize_images:
+                return user_content(text, images, detail=detail)
+            if not images:
+                return text
+            content: list[dict[str, Any]] = [{"type": "text", "text": text}]
+            for _image in images:
+                image_url: dict[str, Any] = {"url": "[image]"}
+                if detail in ("auto", "low", "high"):
+                    image_url["detail"] = detail
+                content.append({"type": "image_url", "image_url": image_url})
+            return content
 
         def append_tool_images(entry: dict[str, Any]) -> None:
             images = tool_image_paths(entry)
@@ -787,11 +1084,29 @@ class Agent:
             messages.append(
                 {
                     "role": "user",
-                    "content": user_content(label, images, detail=tool_image_detail(entry)),
+                    "content": content_with_images(
+                        label,
+                        images,
+                        detail=tool_image_detail(entry),
+                    ),
                 }
             )
 
+        def append_provider_checkpoint() -> None:
+            nonlocal checkpoint_inserted
+            if not checkpoint_message or checkpoint_inserted:
+                return
+            messages.append(copy.deepcopy(checkpoint_message))
+            checkpoint_inserted = True
+
         for position, entry in enumerate(active_entries):
+            entry_id = entry.get("id")
+            if checkpoint_message and not checkpoint_inserted and (
+                not isinstance(checkpoint_compact_id, int)
+                or not isinstance(entry_id, int)
+                or entry_id > checkpoint_compact_id
+            ):
+                append_provider_checkpoint()
             entry_type = entry.get("type")
             if entry_type == "user":
                 if entry.get("synthetic") and any(
@@ -802,7 +1117,10 @@ class Agent:
                 messages.append(
                     {
                         "role": "user",
-                        "content": user_content(str(entry.get("text", "")), entry.get("images") or []),
+                        "content": content_with_images(
+                            str(entry.get("text", "")),
+                            entry.get("images") or [],
+                        ),
                     }
                 )
             elif entry_type == "assistant":
@@ -820,6 +1138,8 @@ class Agent:
                     }
                 else:
                     pending_tool_ids.clear()
+                if "provider_state" in entry:
+                    message["provider_state"] = copy.deepcopy(entry["provider_state"])
                 messages.append(message)
             elif entry_type == "tool":
                 tool_call_id = str(entry.get("tool_call_id", ""))
@@ -838,6 +1158,7 @@ class Agent:
                     }
                 )
                 append_tool_images(entry)
+        append_provider_checkpoint()
         return messages
 
     def _reasoning_for_context(self, entry: dict[str, Any], position: int, last_user_position: int) -> str:
@@ -857,14 +1178,23 @@ class Agent:
         observer: RunObserver | None = None,
     ) -> bool:
         observer = observer or RunObserver()
-        old, _keep = self.split_for_compaction(reason)
-        if not old:
-            return False
         threshold_tokens = int(self.context_window * self.compact_threshold)
         rough_tokens = self.estimate_session_tokens(exact=False)
+        old, _keep = self.split_for_compaction(reason)
+        if not old:
+            await observer.context_usage(
+                self._context_usage_from_estimate(rough_tokens)
+            )
+            return False
         if not force and rough_tokens < int(threshold_tokens * 0.70):
+            await observer.context_usage(
+                self._context_usage_from_estimate(rough_tokens)
+            )
             return False
         estimated_tokens = self.estimate_session_tokens(exact=True)
+        await observer.context_usage(
+            self._context_usage_from_estimate(estimated_tokens)
+        )
         over_threshold = estimated_tokens >= threshold_tokens
         if not force and not over_threshold:
             return False
@@ -900,20 +1230,34 @@ class Agent:
         previous_observer = self._compaction_observer
         self._compaction_observer = observer
         try:
-            summary = await maybe_await(self.compact(self, self.session, reason))
+            compacted = await maybe_await(self.compact(self, self.session, reason))
         finally:
             self._compaction_observer = previous_observer
-        if summary is None:
+        if compacted is None:
             return False
+        result = compacted if isinstance(compacted, CompactionResult) else None
+        summary = result.summary if result else compacted
         if not isinstance(summary, str):
             summary = str(summary)
-        first_kept = keep[0]["id"] if keep else self.session.next_id()
+        first_kept = (
+            result.first_kept
+            if result and result.first_kept is not None
+            else (keep[0]["id"] if keep else self.session.next_id())
+        )
         entry = {
             "type": "compact",
             "reason": reason,
             "first_kept": first_kept,
             "summary": truncate_text(summary.strip(), self.compaction_summary_limit(reason)),
         }
+        if result:
+            entry["method"] = result.method
+            if result.provider_state:
+                entry["provider_state"] = copy.deepcopy(result.provider_state)
+            if result.usage:
+                entry["usage"] = copy.deepcopy(result.usage)
+            if result.latency_ms is not None:
+                entry["latency_ms"] = result.latency_ms
         after = await self.emit_hook(
             "compact",
             "after",
@@ -931,9 +1275,82 @@ class Agent:
                 "summary": entry.get("summary", ""),
                 "old_count": len(old),
                 "keep_count": len(keep),
+                "method": entry.get("method", "local_summary"),
+                "usage": entry.get("usage"),
+                "latency_ms": entry.get("latency_ms"),
             }
         )
+        await observer.context_usage(
+            self._context_usage_from_estimate(
+                self.estimate_session_tokens(exact=True)
+            )
+        )
         return True
+
+    async def complete_provider_compaction(
+        self,
+        messages: list[dict[str, Any]],
+        reason: str,
+        tools: list[dict[str, Any]] | None = None,
+    ) -> ProviderCompactionResult | None:
+        adapter = self.compaction_adapter
+        if adapter is None or not adapter.is_available():
+            return None
+        model = self.compaction_model or self.model
+        observer = self._compaction_observer or RunObserver()
+        await observer.compaction_prompt(
+            {
+                "reason": reason,
+                "stage": "provider_native",
+                "model": model,
+                "messages": messages,
+                "tools": tools or [],
+                "tool_choice": "auto",
+            }
+        )
+        result = await adapter.compact(
+            ProviderCompactionRequest(
+                messages=copy.deepcopy(messages),
+                tools=copy.deepcopy(tools or []),
+                model=model,
+                reason=reason,
+            )
+        )
+        if result is not None and not isinstance(result, ProviderCompactionResult):
+            raise TypeError(
+                "provider compaction adapter must return ProviderCompactionResult or None"
+            )
+        if result is None:
+            return None
+        if not isinstance(result.checkpoint, dict) or not result.checkpoint:
+            raise TypeError(
+                "provider compaction result checkpoint must be a non-empty dictionary"
+            )
+        return ProviderCompactionResult(
+            checkpoint=copy.deepcopy(result.checkpoint),
+            method=str(result.method or "provider_native"),
+            usage=copy.deepcopy(result.usage) if isinstance(result.usage, dict) else None,
+            latency_ms=result.latency_ms,
+        )
+
+    @staticmethod
+    def _accepts_keyword(callback: Callable[..., Any], name: str) -> bool:
+        try:
+            parameters = inspect.signature(callback).parameters.values()
+        except (TypeError, ValueError):
+            return False
+        return any(
+            parameter.kind == inspect.Parameter.VAR_KEYWORD
+            or (
+                parameter.name == name
+                and parameter.kind
+                in {
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
+                }
+            )
+            for parameter in parameters
+        )
 
     async def complete_compaction(
         self,
@@ -942,6 +1359,7 @@ class Agent:
         stage: str,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
+        max_output_tokens: int | None = None,
     ) -> str:
         model = self.compaction_model or self.model
         observer = self._compaction_observer or RunObserver()
@@ -953,15 +1371,40 @@ class Agent:
                 "messages": messages,
                 "tools": tools or [],
                 "tool_choice": tool_choice,
+                "max_output_tokens": max_output_tokens,
+                "max_retries": 0,
             }
         )
         if not observer.watches_compaction:
-            return await self.client.complete_text(messages, model=model, tools=tools, tool_choice=tool_choice)
+            complete_text = self.client.complete_text
+            kwargs: dict[str, Any] = {
+                "model": model,
+                "tools": tools,
+                "tool_choice": tool_choice,
+            }
+            if max_output_tokens is not None and self._accepts_keyword(
+                complete_text, "max_output_tokens"
+            ):
+                kwargs["max_output_tokens"] = max_output_tokens
+            if self._accepts_keyword(complete_text, "max_retries"):
+                kwargs["max_retries"] = 0
+            return await complete_text(messages, **kwargs)
 
         text_parts: list[str] = []
         reasoning_parts: list[str] = []
         stream_chat = getattr(self.client, "stream_chat_stateless", self.client.stream_chat)
-        async for chunk in stream_chat(messages, model=model, tools=tools, tool_choice=tool_choice):
+        stream_kwargs: dict[str, Any] = {
+            "model": model,
+            "tools": tools,
+            "tool_choice": tool_choice,
+        }
+        if max_output_tokens is not None and self._accepts_keyword(
+            stream_chat, "max_output_tokens"
+        ):
+            stream_kwargs["max_output_tokens"] = max_output_tokens
+        if self._accepts_keyword(stream_chat, "max_retries"):
+            stream_kwargs["max_retries"] = 0
+        async for chunk in stream_chat(messages, **stream_kwargs):
             choice = (chunk.get("choices") or [{}])[0]
             delta = choice.get("delta") or {}
             reasoning = reasoning_text_from_delta(delta)
@@ -998,6 +1441,8 @@ class Agent:
 
         final_text = ""
         remaining_overflow_retries = overflow_retries
+        remaining_checkpoint_retries = 1
+        use_provider_checkpoint = True
         round_number = 0
         next_reason = "user"
         next_kind = ""
@@ -1005,7 +1450,13 @@ class Agent:
         turn_context_messages: list[dict[str, Any]] = []
         while max_tool_rounds is None or round_number < max_tool_rounds:
             round_number += 1
-            queued_entries = self._drain_queued_messages()
+            # A tool continuation is still part of the current user request.
+            # Only urgent steering/recovery input may enter there; ordinary
+            # follow-ups wait until that request has produced its final text.
+            urgent_boundary = next_reason == "tool" or next_kind == "steer_boundary"
+            queued_entries = self._drain_queued_messages(
+                high_priority_only=urgent_boundary
+            )
             round_reason = next_reason
             round_kind = next_kind
             if queued_entries:
@@ -1014,7 +1465,9 @@ class Agent:
                 for entry in queued_entries:
                     await observer.synthetic_user(entry)
                 await self.maybe_compact("threshold", observer=observer)
-            messages = self.build_context()
+            messages = self.build_context(
+                use_provider_checkpoint=use_provider_checkpoint
+            )
             if (
                 turn_context_messages
                 and turn_context_index is not None
@@ -1089,22 +1542,34 @@ class Agent:
                 assistant = normalize_assistant(exc.assistant)
                 final_text = assistant.get("text", "")
                 reasoning = assistant.get("reasoning", "")
-                if final_text or reasoning:
+                steer_boundary = bool(exc.event.meta.get("steer_boundary"))
+                if final_text or reasoning or "provider_state" in assistant:
                     entry: dict[str, Any] = {
                         "type": "assistant",
                         "text": final_text,
                         "tool_calls": [],
-                        "warning": "stream_interrupted",
                     }
+                    if not steer_boundary:
+                        entry["warning"] = "stream_interrupted"
                     if reasoning:
                         entry["reasoning"] = reasoning
+                    preserve_provider_state(entry, assistant)
                     self.session.append(entry)
                 if self._queued_messages:
                     next_reason = "queued"
-                    next_kind = ""
+                    next_kind = "steer_boundary" if steer_boundary else ""
                     continue
                 raise
             except Exception as exc:
+                if (
+                    remaining_checkpoint_retries > 0
+                    and self._is_provider_checkpoint_rejection(exc)
+                ):
+                    remaining_checkpoint_retries -= 1
+                    use_provider_checkpoint = False
+                    next_reason = "retry"
+                    next_kind = "compaction_fallback"
+                    continue
                 if remaining_overflow_retries <= 0 or not is_context_overflow_error(exc):
                     raise
                 remaining_overflow_retries -= 1
@@ -1124,9 +1589,12 @@ class Agent:
                     entry = {"type": "assistant", "text": final_text, "tool_calls": []}
                     if reasoning:
                         entry["reasoning"] = reasoning
+                    preserve_provider_state(entry, assistant)
                     self.session.append(entry)
                     next_reason = "queued"
-                    next_kind = ""
+                    next_kind = (
+                        "steer_boundary" if self._has_pending_steer() else ""
+                    )
                     continue
                 response_after = await self.emit_hook(
                     "response",
@@ -1143,12 +1611,14 @@ class Agent:
                 entry: dict[str, Any] = {"type": "assistant", "text": final_text, "tool_calls": []}
                 if reasoning:
                     entry["reasoning"] = reasoning
+                preserve_provider_state(entry, assistant)
                 self.session.append(entry)
                 return final_text
 
             entry = {"type": "assistant", "text": final_text, "tool_calls": tool_calls}
             if reasoning:
                 entry["reasoning"] = reasoning
+            preserve_provider_state(entry, assistant)
             if invalid_tool_calls:
                 entry["invalid_tool_calls"] = invalid_tool_calls
             self.session.append(entry)
@@ -1158,7 +1628,7 @@ class Agent:
                     observer=observer,
                     round_number=round_number,
                 )
-                await observer.tool_result(executed_call, tool_result.text)
+                await observer.tool_result(executed_call, tool_result)
                 tool_entry = {
                     "type": "tool",
                     "tool_call_id": executed_call.get("id"),
@@ -1172,7 +1642,12 @@ class Agent:
                 self.session.append(tool_entry)
                 if tool_result.meta.get("invalid_tool_arguments"):
                     self._queue_tool_argument_recovery(executed_call, tool_result.text)
-            await self.maybe_compact("threshold", observer=observer)
+            # Do not make an urgent user steer wait behind a potentially long
+            # context compaction.  The next loop iteration journals and emits
+            # the synthetic user first, then performs the normal pre-generation
+            # compaction with that message included.
+            if not self._has_pending_steer():
+                await self.maybe_compact("threshold", observer=observer)
             next_reason = "tool"
             next_kind = ""
 
@@ -1190,6 +1665,7 @@ class Agent:
         entry = {"type": "assistant", "text": assistant["text"], "tool_calls": [], "warning": "max_tool_rounds"}
         if assistant["reasoning"]:
             entry["reasoning"] = assistant["reasoning"]
+        preserve_provider_state(entry, assistant)
         self.session.append(entry)
         return assistant["text"]
 
@@ -1206,25 +1682,79 @@ class Agent:
         text_parts: list[str] = []
         reasoning_parts: list[str] = []
         tool_calls: dict[int, dict[str, Any]] = {}
+        provider_state: Any = None
+        active_block_kind: str | None = None
+        tool_block_started = False
 
         def partial_assistant(include_tool_calls: bool = False) -> dict[str, Any]:
             ordered = []
             if include_tool_calls:
                 for index in sorted(tool_calls):
                     ordered.append(tool_calls[index])
-            return {
+            partial = {
                 "text": "".join(text_parts),
                 "reasoning": "".join(reasoning_parts),
                 "tool_calls": ordered,
             }
+            if provider_state is not None:
+                partial["provider_state"] = copy.deepcopy(provider_state)
+            return partial
+
+        def begin_block(kind: str, delta: Any, current: Any) -> None:
+            """Yield to a pending steer before a new semantic block starts.
+
+            Same-kind deltas remain uninterrupted.  Once any tool-call JSON has
+            started, the provider response is allowed to finish so arguments
+            stay valid and every proposed call can receive a matching result.
+            """
+
+            nonlocal active_block_kind, tool_block_started
+            if (
+                not tool_block_started
+                and self._has_pending_steer()
+                and kind != active_block_kind
+            ):
+                event = StreamEvent(
+                    kind=kind,
+                    delta=delta,
+                    current=current,
+                    reason=reason,
+                    meta=self._event_meta(
+                        {
+                            "model": model,
+                            "round": round_number,
+                            "generation_kind": generation_kind,
+                            "steer_boundary": True,
+                            "from_block": active_block_kind or "waiting",
+                            "to_block": kind,
+                        }
+                    ),
+                )
+                event.interrupt("User steer reached the next stream block boundary.")
+                raise StreamInterrupt(event, assistant=partial_assistant())
+            active_block_kind = kind
+            if kind == "tool_call":
+                # Once any call JSON has been admitted, finish the provider
+                # response even if it emits unusual interleaved deltas. This
+                # guarantees that every proposed call remains parseable and
+                # can receive a matching result before a steer is inserted.
+                tool_block_started = True
 
         async for chunk in self.client.stream_chat(messages, tools=tools, model=model):
             choice = (chunk.get("choices") or [{}])[0]
             delta = choice.get("delta") or {}
+            state_update = chunk.get("provider_state", delta.get("provider_state"))
+            if state_update is not None:
+                provider_state = copy.deepcopy(state_update)
             reasoning = reasoning_text_from_delta(delta)
             content = delta.get("content")
             tool_deltas = delta.get("tool_calls") or []
             if reasoning:
+                begin_block(
+                    "reasoning",
+                    reasoning,
+                    "".join(reasoning_parts) + reasoning,
+                )
                 await self._emit_stream_event(
                     "reasoning",
                     reasoning,
@@ -1232,10 +1762,12 @@ class Agent:
                     {"model": model, "round": round_number, "generation_kind": generation_kind},
                     reason=reason,
                     assistant=partial_assistant(),
+                    observer=observer,
                 )
                 reasoning_parts.append(reasoning)
                 await observer.reasoning(reasoning)
             if content:
+                begin_block("text", content, "".join(text_parts) + content)
                 await self._emit_stream_event(
                     "text",
                     content,
@@ -1243,6 +1775,7 @@ class Agent:
                     {"model": model, "round": round_number, "generation_kind": generation_kind},
                     reason=reason,
                     assistant=partial_assistant(),
+                    observer=observer,
                 )
                 text_parts.append(content)
                 await observer.text(content)
@@ -1266,6 +1799,7 @@ class Agent:
                     "type": current.get("type"),
                     "function": dict(current["function"]),
                 }
+                begin_block("tool_call", call_delta, current_call)
                 await self._emit_stream_event(
                     "tool_call",
                     call_delta,
@@ -1278,6 +1812,7 @@ class Agent:
                     },
                     reason=reason,
                     assistant=partial_assistant(),
+                    observer=observer,
                 )
                 name_delta = function_delta.get("name") or ""
                 arguments_delta = function_delta.get("arguments") or ""
@@ -1303,7 +1838,14 @@ class Agent:
             if not call.get("id"):
                 call["id"] = f"call_{index}"
             ordered_calls.append(call)
-        return {"text": "".join(text_parts), "reasoning": "".join(reasoning_parts), "tool_calls": ordered_calls}
+        assistant = {
+            "text": "".join(text_parts),
+            "reasoning": "".join(reasoning_parts),
+            "tool_calls": ordered_calls,
+        }
+        if provider_state is not None:
+            assistant["provider_state"] = provider_state
+        return assistant
 
     def make_tool_call(self, name: str, args: dict[str, Any] | None = None, call_id: str | None = None) -> dict[str, Any]:
         return {
@@ -1435,7 +1977,7 @@ class Agent:
             meta=after.value.get("meta") if isinstance(after.value.get("meta"), dict) else result.meta,
         )
         if emit_result:
-            await observer.tool_result(call, final.text)
+            await observer.tool_result(call, final)
         return call, final
 
 
