@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import miki
 import os
 import tempfile
 import textwrap
@@ -11,44 +10,45 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import miki
 from miki import (
-    Agent,
     HookEvent,
     HookInterrupt,
     JsonlSession,
-    ModelPreset,
+    ModelClient,
     Provider,
     ProviderCompactionResult,
-    RunObserver,
     StreamEvent,
     StreamInterrupt,
-    Tool,
     ToolContext,
     ToolResult,
     as_tool,
+    create_agent,
     data_url_for_image,
     default_compact,
-    load_model_preset,
     parse_tool_arguments,
     register_provider,
     tool_schema,
     unregister_provider,
     user_content,
 )
+from miki.client import (
+    DEFAULT_MODEL,
+    context_window_from_model_metadata,
+    vision_context_window_from_model_metadata,
+)
 from miki.core import (
     DEFAULT_CONTEXT_WINDOW,
-    DEFAULT_MODEL,
     DEFAULT_SYSTEM_PROMPT,
-    context_window_from_model_metadata,
     maybe_await,
-    tool_parameters,
 )
-from miki.client import vision_context_window_from_model_metadata
+from miki.shell import sh as default_shell
 from miki.terminal import context_injections
-from miki.default_extensions.shell import sh as default_shell
+from miki.tools import tool_parameters
+from tests.support import observe
 
 
-class FakeClient:
+class FakeClient(ModelClient):
     def __init__(
         self,
         streams: list[list[dict[str, Any]] | Exception] | None = None,
@@ -84,7 +84,19 @@ class FakeClient:
         *,
         max_output_tokens=None,
         max_retries=None,
+        independent=False,
     ):
+        if independent:
+            text = await self.complete_text(
+                messages,
+                model,
+                tools,
+                tool_choice,
+                max_output_tokens=max_output_tokens,
+                max_retries=max_retries,
+            )
+            yield {"choices": [{"delta": {"content": text}}]}
+            return
         self.stream_messages.append(messages)
         self.stream_models.append(model)
         self.stream_tools.append(tools)
@@ -209,7 +221,15 @@ class SessionTests(unittest.TestCase):
                     ],
                 }
             )
-            session.append({"type": "tool", "tool_call_id": "call_1", "name": "echo", "args": {"text": "hi"}, "result": "hi"})
+            session.append(
+                {
+                    "type": "tool",
+                    "tool_call_id": "call_1",
+                    "name": "echo",
+                    "args": {"text": "hi"},
+                    "result": "hi",
+                }
+            )
             session.append({"type": "assistant", "text": "done"})
             old, keep = session.split_for_compaction(keep_last=2)
             self.assertEqual([entry["type"] for entry in old], ["user"])
@@ -217,12 +237,47 @@ class SessionTests(unittest.TestCase):
 
 
 class AgentTests(unittest.IsolatedAsyncioTestCase):
-    async def test_agent_defaults_to_full_context_vision_profile(self):
+    async def test_bundled_image_extension_opens_images_in_a_tool_batch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("first.png", "second.png"):
+                (root / name).write_bytes(b"\x89PNG\r\n\x1a\n")
+            calls = [
+                {
+                    "index": index,
+                    "id": f"call_{index}",
+                    "function": {
+                        "name": "view_image",
+                        "arguments": json.dumps({"path": path}),
+                    },
+                }
+                for index, path in enumerate(("first.png", "second.png"))
+            ]
+            client = FakeClient(streams=[
+                [{"choices": [{"delta": {"tool_calls": calls}}]}],
+                [{"choices": [{"delta": {"content": "I can see both."}}]}],
+            ])
+            agent = create_agent(config=False, cwd=root, client=client)
+            self.addAsyncCleanup(agent.aclose)
+
+            self.assertEqual(await agent.run("Inspect both pictures"), "I can see both.")
+            self.assertIn("miki.view_image", agent.extension_sources)
+            next_messages = client.stream_messages[1][-4:]
+            self.assertEqual([m["role"] for m in next_messages], ["tool", "tool", "user", "user"])
+            for message, name in zip(next_messages[2:], ("first.png", "second.png")):
+                label, image = message["content"]
+                self.assertIn(str(root / name), label["text"])
+                self.assertEqual(image["image_url"]["url"], data_url_for_image(root / name))
+            self.assertTrue((await agent.call_tool("view_image", {"path": "missing.png"})).is_error)
+
+    async def test_agent_defaults_to_neutral_openai_configuration(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {}, clear=True):
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient())
+            agent = create_agent(
+                config=False, session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient()
+            )
             self.assertEqual(agent.model, DEFAULT_MODEL)
             self.assertEqual(agent.context_window, DEFAULT_CONTEXT_WINDOW)
-            self.assertEqual(agent.reasoning_history, "current_turn")
+            self.assertEqual(agent.reasoning_history, "strip")
             self.assertEqual(agent.system_prompt, DEFAULT_SYSTEM_PROMPT)
             self.assertIn("always use feminine forms", agent.system_prompt)
 
@@ -231,10 +286,11 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             ext = Path(tmp) / "ext.py"
             ext.write_text(
                 "def setup(agent):\n"
-                "    agent.set_system_block('Coding Rules', 'Use the extension tools when useful.')\n",
+                "    agent.prompt('Coding Rules', 'Use the extension tools when useful.')\n",
                 encoding="utf-8",
             )
-            agent = Agent(
+            agent = create_agent(
+                config=False,
                 session=JsonlSession.load(Path(tmp) / "s.jsonl"),
                 client=FakeClient(),
                 extensions=[str(ext)],
@@ -247,11 +303,18 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
     async def test_agent_detects_context_window_from_model_metadata(self):
         with tempfile.TemporaryDirectory() as tmp:
             client = FakeClient(models=[{"id": "fake", "metadata": {"max_model_len": 12345}}])
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=client, model="fake")
+            agent = create_agent(
+                config=False,
+                session=JsonlSession.load(Path(tmp) / "s.jsonl"),
+                client=client,
+                model="fake",
+            )
             self.assertEqual(agent.context_window, 12345)
 
     def test_context_window_metadata_parser_handles_common_shapes(self):
-        self.assertEqual(context_window_from_model_metadata({"id": "m", "meta": {"context": 32768}}), 32768)
+        self.assertEqual(
+            context_window_from_model_metadata({"id": "m", "meta": {"context": 32768}}), 32768
+        )
         self.assertEqual(context_window_from_model_metadata({"context_length": "4096"}), 4096)
         self.assertEqual(context_window_from_model_metadata({"model_info": {"n_ctx": 8192}}), 8192)
         self.assertIsNone(context_window_from_model_metadata({"id": "plain"}))
@@ -280,49 +343,31 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 "context_window = 4321\n"
                 'compaction_model = "compact-model"\n'
                 'reasoning_history = "preserve"\n'
-                '[extra_body.chat_template_kwargs]\n'
+                "[extra_body.chat_template_kwargs]\n"
                 "preserve_thinking = true\n",
                 encoding="utf-8",
             )
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), model_preset=preset)
+            agent = create_agent(
+                config=False, session=JsonlSession.load(Path(tmp) / "s.jsonl"), preset=preset
+            )
             self.assertEqual(agent.model, "preset-model")
             self.assertEqual(agent.context_window, 4321)
             self.assertEqual(agent.compaction_model, "compact-model")
             self.assertEqual(agent.reasoning_history, "preserve")
-            self.assertEqual(agent.client.extra_body["chat_template_kwargs"], {"preserve_thinking": True})
-
-    def test_loads_bundled_model_preset(self):
-        preset = load_model_preset("gemma4-26b-a4b-qat")
-        self.assertEqual(preset.model, DEFAULT_MODEL)
-        self.assertEqual(preset.reasoning_history, "current_turn")
-
-    async def test_reasoning_history_is_preserved_by_qwen_preset(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            session = JsonlSession.load(Path(tmp) / "s.jsonl")
-            session.append({"type": "user", "text": "hi"})
-            session.append({"type": "assistant", "text": "answer", "reasoning": "private"})
-            messages = Agent(session=session, client=FakeClient(), model_preset="qwen36-35b-a3b").build_context()
-            self.assertEqual(messages[-1]["reasoning_content"], "private")
-
-    def test_qwen38_preset_uses_dynamic_vision_and_xhigh_reasoning(self):
-        preset = load_model_preset("qwen38-27b")
-        self.assertEqual(preset.model, "qwen38-27b")
-        self.assertEqual(preset.reasoning_history, "preserve")
-        self.assertEqual(preset.extra_body["reasoning_effort"], "xhigh")
-        self.assertEqual(
-            preset.extra_body["chat_template_kwargs"],
-            {"preserve_thinking": True, "reasoning_effort": "xhigh"},
-        )
+            self.assertEqual(
+                agent.client.extra_body["chat_template_kwargs"], {"preserve_thinking": True}
+            )
 
     async def test_reasoning_history_can_be_stripped(self):
         with tempfile.TemporaryDirectory() as tmp:
             session = JsonlSession.load(Path(tmp) / "s.jsonl")
             session.append({"type": "user", "text": "hi"})
             session.append({"type": "assistant", "text": "answer", "reasoning": "private"})
-            agent = Agent(
+            agent = create_agent(
+                config=False,
                 session=session,
                 client=FakeClient(),
-                model_preset=ModelPreset(reasoning_history="strip"),
+                reasoning_history="strip",
             )
             messages = agent.build_context()
             self.assertNotIn("reasoning_content", messages[-1])
@@ -332,10 +377,12 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             session = JsonlSession.load(Path(tmp) / "s.jsonl")
             session.append({"type": "user", "text": "hi"})
             session.append({"type": "assistant", "text": "answer", "reasoning": "private"})
-            agent = Agent(
+            agent = create_agent(
+                config=False,
                 session=session,
                 client=FakeClient(),
-                model_preset=ModelPreset(reasoning_history="preserve", reasoning_field="reasoning"),
+                reasoning_history="preserve",
+                reasoning_field="reasoning",
             )
             messages = agent.build_context()
             self.assertEqual(messages[-1]["reasoning"], "private")
@@ -344,13 +391,16 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             session = JsonlSession.load(Path(tmp) / "s.jsonl")
             session.append({"type": "user", "text": "old"})
-            session.append({"type": "assistant", "text": "old answer", "reasoning": "old reasoning"})
+            session.append(
+                {"type": "assistant", "text": "old answer", "reasoning": "old reasoning"}
+            )
             session.append({"type": "user", "text": "new"})
             session.append({"type": "assistant", "text": "", "reasoning": "new reasoning"})
-            agent = Agent(
+            agent = create_agent(
+                config=False,
                 session=session,
                 client=FakeClient(),
-                model_preset=ModelPreset(reasoning_history="current_turn"),
+                reasoning_history="current_turn",
             )
             messages = agent.build_context()
             assistant_messages = [message for message in messages if message["role"] == "assistant"]
@@ -362,8 +412,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             session = JsonlSession.load(Path(tmp) / "s.jsonl")
             session.append({"type": "user", "text": "x" * 900})
             client = FakeClient(token_counter=lambda text: 123)
-            agent = Agent(session=session, client=client, context_window=1_000)
+            agent = create_agent(config=False, session=session, client=client, context_window=1_000)
 
+            agent.add_tool("large_schema", lambda: "", description="x" * 700)
             self.assertEqual(agent.context_usage()["estimated_tokens"], 246)
             self.assertEqual(agent.context_usage()["estimated_tokens"], 246)
             self.assertEqual(len(client.tokenize_calls), 2)
@@ -371,25 +422,33 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
     async def test_agent_token_estimate_counts_inline_images_without_tokenizing_base64(self):
         with tempfile.TemporaryDirectory() as tmp:
             client = FakeClient(token_counter=lambda text: max(1, len(text) // 4))
-            agent = Agent(
+            agent = create_agent(
+                config=False,
                 session=JsonlSession.load(Path(tmp) / "s.jsonl"),
                 client=client,
                 context_window=32_768,
             )
-            short = [{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "x" * 900},
-                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}},
-                ],
-            }]
-            large = [{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "x" * 900},
-                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + "A" * 1_000_000}},
-                ],
-            }]
+            short = [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "x" * 900},
+                        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}},
+                    ],
+                }
+            ]
+            large = [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "x" * 900},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "data:image/jpeg;base64," + "A" * 1_000_000},
+                        },
+                    ],
+                }
+            ]
 
             self.assertEqual(
                 agent.estimate_messages_tokens(short),
@@ -408,7 +467,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     "images": [str(Path(tmp) / "large-photo.jpg")],
                 }
             )
-            agent = Agent(session=session, client=FakeClient())
+            agent = create_agent(config=False, session=session, client=FakeClient())
 
             with patch(
                 "miki.core.user_content",
@@ -424,12 +483,12 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             session = JsonlSession.load(Path(tmp) / "s.jsonl")
             session.append({"type": "user", "text": "hello"})
-            agent = Agent(session=session, client=FakeClient(), context_window=1_000)
+            agent = create_agent(
+                config=False, session=session, client=FakeClient(), context_window=1_000
+            )
             updates: list[dict[str, Any]] = []
 
-            compacted = await agent.maybe_compact(
-                observer=RunObserver(on_context_usage=updates.append)
-            )
+            compacted = await agent.maybe_compact(events=observe(on_context_usage=updates.append))
 
             self.assertFalse(compacted)
             self.assertEqual(len(updates), 1)
@@ -454,7 +513,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                             "type": "function",
                             "function": {
                                 "name": "write",
-                                "arguments": json.dumps({"path": "big.txt", "content": long_content}),
+                                "arguments": json.dumps(
+                                    {"path": "big.txt", "content": long_content}
+                                ),
                             },
                         }
                     ],
@@ -469,7 +530,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     "result": "Created big.txt",
                 }
             )
-            agent = Agent(session=session, client=FakeClient())
+            agent = create_agent(config=False, session=session, client=FakeClient())
 
             estimated = agent.estimate_session_tokens(exact=False)
             visible_estimate = agent.estimate_messages_tokens(agent.build_context(), exact=False)
@@ -482,7 +543,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 ),
                 exact=False,
             )
-            raw_log_estimate = agent.estimate_text_tokens(json.dumps(session.active_entries()), exact=False)
+            raw_log_estimate = agent.estimate_text_tokens(
+                json.dumps(session.active_entries()), exact=False
+            )
 
             self.assertEqual(estimated, visible_estimate + tool_estimate)
             self.assertLess(estimated, raw_log_estimate)
@@ -490,7 +553,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
     async def test_agent_estimates_tokens_when_tokenizer_is_unavailable(self):
         with tempfile.TemporaryDirectory() as tmp:
             client = FakeClient(token_counter=None)
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=client)
+            agent = create_agent(
+                config=False, session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=client
+            )
             text = "x" * 900
 
             self.assertEqual(agent.estimate_text_tokens(text), 225)
@@ -499,7 +564,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_call_tool_reuses_tool_hooks_observer_and_context(self):
         with tempfile.TemporaryDirectory() as tmp:
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient())
+            agent = create_agent(
+                config=False, session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient()
+            )
             hook_events: list[tuple[str, str, str, int]] = []
             starts: list[str] = []
             results: list[str] = []
@@ -525,12 +592,14 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             agent.add_tool("parent", parent)
             agent.add_hook("tool.before", hook)
             agent.add_hook("tool.after", hook)
-            observer = RunObserver(
+            observer = observe(
                 on_tool_start=lambda call: starts.append(call["function"]["name"]),
-                on_tool_result=lambda call, result: results.append(f"{call['function']['name']}={result}"),
+                on_tool_result=lambda call, result: results.append(
+                    f"{call['function']['name']}={result}"
+                ),
             )
 
-            result = await agent.call_tool("parent", observer=observer)
+            result = await agent.call_tool("parent", events=observer)
 
             self.assertEqual(result.text, "parent:child:ok")
             self.assertEqual(result.meta, {"nested": "child:ok"})
@@ -548,7 +617,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             session.append({"type": "user", "text": "old"})
             session.append({"type": "compact", "first_kept": 1, "summary": "old summary"})
             session.append({"type": "user", "text": "new"})
-            agent = Agent(session=session, client=FakeClient())
+            agent = create_agent(config=False, session=session, client=FakeClient())
             messages = agent.build_context()
             self.assertNotIn("old summary", messages[0]["content"])
             self.assertEqual(messages[1]["role"], "user")
@@ -573,7 +642,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     "provider_state": {"opaque": "must-not-leak"},
                 }
             )
-            agent = Agent(session=session, client=FakeClient())
+            agent = create_agent(config=False, session=session, client=FakeClient())
 
             without_adapter = json.dumps(agent.build_context(), ensure_ascii=False)
             self.assertIn("portable recovery memory", without_adapter)
@@ -601,15 +670,30 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     ],
                 }
             )
-            session.append({"type": "tool", "tool_call_id": "call_1", "name": "echo", "args": {"text": "hi"}, "result": "hi"})
+            session.append(
+                {
+                    "type": "tool",
+                    "tool_call_id": "call_1",
+                    "name": "echo",
+                    "args": {"text": "hi"},
+                    "result": "hi",
+                }
+            )
             session.append({"type": "assistant", "text": "done"})
-            agent = Agent(session=session, client=FakeClient(completion="old summary"), keep_last=2)
+            agent = create_agent(
+                config=False,
+                session=session,
+                client=FakeClient(completion="old summary"),
+                keep_last=2,
+            )
 
             self.assertTrue(await agent.maybe_compact("manual", force=True))
             compact = session.latest_compact()
             self.assertEqual(compact["first_kept"], 1)
             messages = agent.build_context()
-            self.assertEqual([message["role"] for message in messages[2:]], ["assistant", "tool", "assistant"])
+            self.assertEqual(
+                [message["role"] for message in messages[2:]], ["assistant", "tool", "assistant"]
+            )
             self.assertEqual(messages[2]["tool_calls"][0]["id"], "call_1")
             self.assertEqual(messages[3]["tool_call_id"], "call_1")
 
@@ -629,8 +713,16 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     ],
                 }
             )
-            session.append({"type": "tool", "tool_call_id": "call_1", "name": "echo", "args": {"text": "hi"}, "result": "hi"})
-            agent = Agent(session=session, client=FakeClient())
+            session.append(
+                {
+                    "type": "tool",
+                    "tool_call_id": "call_1",
+                    "name": "echo",
+                    "args": {"text": "hi"},
+                    "result": "hi",
+                }
+            )
+            agent = create_agent(config=False, session=session, client=FakeClient())
 
             messages = agent.build_context()
             self.assertEqual([message["role"] for message in messages[1:]], ["assistant", "tool"])
@@ -647,13 +739,24 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                         {
                             "id": "call_1",
                             "type": "function",
-                            "function": {"name": "write", "arguments": '{"path":"x","content":"unterminated'},
+                            "function": {
+                                "name": "write",
+                                "arguments": '{"path":"x","content":"unterminated',
+                            },
                         }
                     ],
                 }
             )
-            session.append({"type": "tool", "tool_call_id": "call_1", "name": "write", "args": {}, "result": "failed"})
-            agent = Agent(session=session, client=FakeClient())
+            session.append(
+                {
+                    "type": "tool",
+                    "tool_call_id": "call_1",
+                    "name": "write",
+                    "args": {},
+                    "result": "failed",
+                }
+            )
+            agent = create_agent(config=False, session=session, client=FakeClient())
 
             messages = agent.build_context()
             self.assertEqual([message["role"] for message in messages[1:]], ["assistant", "tool"])
@@ -678,13 +781,25 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     ],
                 }
             )
-            session.append({"type": "tool", "tool_call_id": "call_1", "name": "echo", "args": {"text": "hi"}, "result": "hi"})
-            session.append({"type": "compact", "first_kept": 1, "summary": "assistant tool call summarized"})
-            agent = Agent(session=session, client=FakeClient())
+            session.append(
+                {
+                    "type": "tool",
+                    "tool_call_id": "call_1",
+                    "name": "echo",
+                    "args": {"text": "hi"},
+                    "result": "hi",
+                }
+            )
+            session.append(
+                {"type": "compact", "first_kept": 1, "summary": "assistant tool call summarized"}
+            )
+            agent = create_agent(config=False, session=session, client=FakeClient())
 
             messages = agent.build_context()
             self.assertEqual(messages[2]["role"], "assistant")
-            self.assertIn("Tool result without matching raw assistant tool call", messages[2]["content"])
+            self.assertIn(
+                "Tool result without matching raw assistant tool call", messages[2]["content"]
+            )
             self.assertIn("hi", messages[2]["content"])
 
     async def test_build_context_encodes_images_as_data_urls(self):
@@ -693,7 +808,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             image.write_bytes(b"\x89PNG\r\n\x1a\n")
             session = JsonlSession.load(Path(tmp) / "s.jsonl")
             session.append({"type": "user", "text": "inspect", "images": [str(image)]})
-            agent = Agent(session=session, client=FakeClient())
+            agent = create_agent(config=False, session=session, client=FakeClient())
             content = agent.build_context()[1]["content"]
             self.assertEqual(content[0], {"type": "text", "text": "inspect"})
             self.assertEqual(content[1]["type"], "image_url")
@@ -715,7 +830,10 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                         {
                             "id": "call_1",
                             "type": "function",
-                            "function": {"name": "view_image", "arguments": f'{{"path":"{image}"}}'},
+                            "function": {
+                                "name": "view_image",
+                                "arguments": f'{{"path":"{image}"}}',
+                            },
                         }
                     ],
                 }
@@ -730,10 +848,12 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     "meta": {"images": [str(image)], "image_detail": "high"},
                 }
             )
-            agent = Agent(session=session, client=FakeClient())
+            agent = create_agent(config=False, session=session, client=FakeClient())
 
             messages = agent.build_context()
-            self.assertEqual([message["role"] for message in messages[1:]], ["assistant", "tool", "user"])
+            self.assertEqual(
+                [message["role"] for message in messages[1:]], ["assistant", "tool", "user"]
+            )
             self.assertEqual(messages[2]["tool_call_id"], "call_1")
             content = messages[3]["content"]
             self.assertIn("Image attachment from tool `view_image`", content[0]["text"])
@@ -745,24 +865,31 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             ext = Path(tmp) / "ext.py"
             ext.write_text(
                 textwrap.dedent(
-                    """
-                    def setup(agent):
-                        del agent.tools["sh"]
-                        async def hello(name: str):
-                            return "hello " + name
-                        agent.tools["hello"] = hello
-                        def hook(event, agent):
-                            event.value["messages"].append({"role": "system", "content": "hooked"})
-                        agent.hooks["generation"]["before"].append(hook)
-                    """
+                    "\n"
+                    "                    def setup(agent):\n"
+                    '                        agent.remove("tool", "sh")\n'
+                    "                        async def hello(name: str):\n"
+                    '                            return "hello " + name\n'
+                    '                        agent.tool("hello", hello)\n'
+                    "                        def hook(event, agent):\n"
+                    '                            event.value["messages"].append({"role": "system", "content": "hooked"})\n'
+                    '                        agent.hook("generation.before", hook)\n'
+                    "                    "
                 ),
                 encoding="utf-8",
             )
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient(), extensions=[str(ext)])
+            agent = create_agent(
+                config=False,
+                session=JsonlSession.load(Path(tmp) / "s.jsonl"),
+                client=FakeClient(),
+                extensions=[str(ext)],
+            )
             self.assertNotIn("sh", agent.tools)
             self.assertIn("hello", agent.tools)
             messages = agent.build_context()
-            event = HookEvent("generation", "before", {"messages": messages, "model": agent.model, "tools": []})
+            event = HookEvent(
+                "generation", "before", {"messages": messages, "model": agent.model, "tools": []}
+            )
             for hook in agent.hooks["generation"]["before"]:
                 await maybe_await(hook(event, agent))
             messages = event.value["messages"]
@@ -770,26 +897,35 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_default_shell_tool_comes_from_default_extension(self):
         with tempfile.TemporaryDirectory() as tmp:
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient())
+            agent = create_agent(
+                config=False, session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient()
+            )
             self.assertIn("sh", agent.tools)
             tool = as_tool("sh", agent.tools["sh"])
-            self.assertEqual(tool.func.__module__, "miki.default_extensions.shell")
+            self.assertEqual(tool.func.__module__, "miki.shell")
             schema = tool_parameters(tool)
             self.assertIn("command", schema["properties"])
             self.assertNotIn("on_output", schema["properties"])
 
     async def test_default_shell_starts_from_agent_launch_cwd(self):
         original = os.getcwd()
-        with tempfile.TemporaryDirectory() as launch_tmp, tempfile.TemporaryDirectory() as other_tmp:
+        with (
+            tempfile.TemporaryDirectory() as launch_tmp,
+            tempfile.TemporaryDirectory() as other_tmp,
+        ):
             try:
                 os.chdir(launch_tmp)
-                agent = Agent(session=JsonlSession.load(Path(launch_tmp) / "s.jsonl"), client=FakeClient())
+                agent = create_agent(
+                    config=False,
+                    session=JsonlSession.load(Path(launch_tmp) / "s.jsonl"),
+                    client=FakeClient(),
+                )
                 os.chdir(other_tmp)
                 result = await as_tool("sh", agent.tools["sh"])(command="pwd")
             finally:
                 os.chdir(original)
-        self.assertIn(str(Path(launch_tmp).resolve()), result)
-        self.assertNotIn(str(Path(other_tmp).resolve()), result)
+        self.assertIn(str(Path(launch_tmp).resolve()), result.text)
+        self.assertNotIn(str(Path(other_tmp).resolve()), result.text)
 
     async def test_default_shell_normalizes_timeout_and_reaps_every_error_path(self):
         with warnings.catch_warnings(record=True) as caught:
@@ -798,8 +934,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             timed_out = await default_shell("sleep 1", timeout="0.01")
             with self.assertRaisesRegex(ValueError, "positive number of seconds"):
                 await default_shell("printf never-started", timeout="not-a-number")
-        self.assertIn("ready", completed)
-        self.assertIn("timed out after 0.01s", timed_out)
+        self.assertIn("ready", completed.text)
+        self.assertIn("timed out after 0.01s", timed_out.text)
         self.assertFalse(
             [warning for warning in caught if issubclass(warning.category, RuntimeWarning)],
             caught,
@@ -813,7 +949,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 f"sleep 30 & echo $! > {pid_file}; wait",
                 timeout=0.05,
             )
-            self.assertIn("timed out", result)
+            self.assertIn("timed out", result.text)
             child_pid = int(pid_file.read_text(encoding="utf-8").strip())
             with self.assertRaises(ProcessLookupError):
                 os.kill(child_pid, 0)
@@ -822,7 +958,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             session = JsonlSession.load(Path(tmp) / "s.jsonl")
             session.append({"type": "user", "text": "hello"})
-            agent = Agent(session=session, client=FakeClient(), context_window=1000)
+            agent = create_agent(
+                config=False, session=session, client=FakeClient(), context_window=1000
+            )
             agent.state.setdefault("little", {})["read_files"] = set()
             usage = agent.context_usage()
             self.assertIn("little", agent.state)
@@ -837,29 +975,43 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             [{"choices": [{"delta": {"content": "fixed answer"}}]}],
         ]
         with tempfile.TemporaryDirectory() as tmp:
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient(streams))
+            agent = create_agent(
+                config=False,
+                session=JsonlSession.load(Path(tmp) / "s.jsonl"),
+                client=FakeClient(streams),
+            )
 
             def steer(event, agent):
                 if not agent.state.get("steered"):
                     agent.state["steered"] = True
-                    agent.queue_message("Please fix the previous answer.", priority="high", kind="steer")
+                    agent.queue_message(
+                        "Please fix the previous answer.", priority="high", kind="steer"
+                    )
 
             synthetic: list[dict[str, Any]] = []
             agent.add_hook("generation.after", steer)
-            observer = RunObserver(on_synthetic_user=synthetic.append)
-            self.assertEqual(await agent.run("go", observer=observer, max_tool_rounds=2), "fixed answer")
+            observer = observe(on_synthetic_user=synthetic.append)
+            self.assertEqual(
+                await agent.run("go", events=observer, max_tool_rounds=2), "fixed answer"
+            )
             entries = agent.session.entries()
-            self.assertEqual([entry["type"] for entry in entries], ["user", "assistant", "user", "assistant"])
+            self.assertEqual(
+                [entry["type"] for entry in entries], ["user", "assistant", "user", "assistant"]
+            )
             self.assertEqual(entries[2]["text"], "Please fix the previous answer.")
             self.assertTrue(entries[2]["synthetic"])
             self.assertEqual(entries[2]["kind"], "steer")
             self.assertEqual(entries[2]["priority"], "high")
             self.assertEqual(synthetic, [entries[2]])
-            self.assertEqual(agent.client.stream_messages[1][-1]["content"], "Please fix the previous answer.")
+            self.assertEqual(
+                agent.client.stream_messages[1][-1]["content"], "Please fix the previous answer."
+            )
 
     async def test_queue_message_keeps_high_priority_first(self):
         with tempfile.TemporaryDirectory() as tmp:
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient())
+            agent = create_agent(
+                config=False, session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient()
+            )
             agent.queue_message("normal", kind="followup")
             agent.queue_message("urgent", priority="high", kind="steer")
             drained = agent._drain_queued_messages()
@@ -870,7 +1022,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_external_queue_message_can_be_edited_and_removed_by_stable_id(self):
         with tempfile.TemporaryDirectory() as tmp:
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient())
+            agent = create_agent(
+                config=False, session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient()
+            )
             agent.queue_message(
                 "first draft",
                 images=["one.png"],
@@ -903,19 +1057,41 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             session = JsonlSession.load(Path(tmp) / "s.jsonl")
             session.append({"type": "user", "text": "real task", "images": []})
-            session.append({"type": "user", "text": "one-shot steer", "images": [], "synthetic": True, "kind": "steer"})
+            session.append(
+                {
+                    "type": "user",
+                    "text": "one-shot steer",
+                    "images": [],
+                    "synthetic": True,
+                    "kind": "steer",
+                }
+            )
             session.append({"type": "assistant", "text": "ack", "tool_calls": []})
 
-            messages = Agent(session=session, client=FakeClient()).build_context()
-            user_text = "\n".join(str(message.get("content", "")) for message in messages if message["role"] == "user")
+            messages = create_agent(
+                config=False, session=session, client=FakeClient()
+            ).build_context()
+            user_text = "\n".join(
+                str(message.get("content", "")) for message in messages if message["role"] == "user"
+            )
             self.assertIn("real task", user_text)
             self.assertNotIn("one-shot steer", user_text)
 
             fresh = JsonlSession.load(Path(tmp) / "fresh.jsonl")
             fresh.append({"type": "user", "text": "real task", "images": []})
-            fresh.append({"type": "user", "text": "pending steer", "images": [], "synthetic": True, "kind": "steer"})
-            pending = Agent(session=fresh, client=FakeClient()).build_context()
-            pending_user_text = "\n".join(str(message.get("content", "")) for message in pending if message["role"] == "user")
+            fresh.append(
+                {
+                    "type": "user",
+                    "text": "pending steer",
+                    "images": [],
+                    "synthetic": True,
+                    "kind": "steer",
+                }
+            )
+            pending = create_agent(config=False, session=fresh, client=FakeClient()).build_context()
+            pending_user_text = "\n".join(
+                str(message.get("content", "")) for message in pending if message["role"] == "user"
+            )
             self.assertIn("pending steer", pending_user_text)
 
     async def test_generation_stream_hook_can_interrupt_and_queue_message(self):
@@ -927,7 +1103,11 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             [{"choices": [{"delta": {"content": "continued"}}]}],
         ]
         with tempfile.TemporaryDirectory() as tmp:
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient(streams))
+            agent = create_agent(
+                config=False,
+                session=JsonlSession.load(Path(tmp) / "s.jsonl"),
+                client=FakeClient(streams),
+            )
 
             def guard(event, agent):
                 if event.kind == "reasoning":
@@ -945,7 +1125,11 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
     async def test_generation_stream_hook_interrupt_without_queue_aborts_run(self):
         stream = [{"choices": [{"delta": {"content": "stop"}}]}]
         with tempfile.TemporaryDirectory() as tmp:
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient([stream]))
+            agent = create_agent(
+                config=False,
+                session=JsonlSession.load(Path(tmp) / "s.jsonl"),
+                client=FakeClient([stream]),
+            )
 
             def guard(event, agent):
                 event.interrupt("no stream")
@@ -983,7 +1167,11 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             [{"choices": [{"delta": {"content": "changed course"}}]}],
         ]
         with tempfile.TemporaryDirectory() as tmp:
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient(streams))
+            agent = create_agent(
+                config=False,
+                session=JsonlSession.load(Path(tmp) / "s.jsonl"),
+                client=FakeClient(streams),
+            )
             executed: list[str] = []
             observed: list[tuple[str, str]] = []
 
@@ -997,16 +1185,22 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     agent.queue_message("steer now", priority="high", kind="steer")
 
             agent.add_tool("echo", echo)
-            observer = RunObserver(
+            observer = observe(
                 on_reasoning=reasoning,
                 on_text=lambda value: observed.append(("text", value)),
-                on_tool_call_text=lambda call, event: observed.append(("tool_call", event["arguments_delta"])),
-                on_tool_start=lambda call: observed.append(("tool_start", call["function"]["name"])),
+                on_tool_call_text=lambda call, event: observed.append(
+                    ("tool_call", event["arguments_delta"])
+                ),
+                on_tool_start=lambda call: observed.append(
+                    ("tool_start", call["function"]["name"])
+                ),
                 on_tool_result=lambda call, result: observed.append(("tool_result", result)),
                 on_synthetic_user=lambda entry: observed.append(("synthetic_user", entry["text"])),
             )
 
-            self.assertEqual(await agent.run("go", observer=observer, max_tool_rounds=3), "changed course")
+            self.assertEqual(
+                await agent.run("go", events=observer, max_tool_rounds=3), "changed course"
+            )
             self.assertEqual(executed, [])
             self.assertEqual(
                 observed,
@@ -1048,7 +1242,11 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             [{"choices": [{"delta": {"content": "new answer"}}]}],
         ]
         with tempfile.TemporaryDirectory() as tmp:
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient(streams))
+            agent = create_agent(
+                config=False,
+                session=JsonlSession.load(Path(tmp) / "s.jsonl"),
+                client=FakeClient(streams),
+            )
             observed: list[tuple[str, str]] = []
 
             def reasoning(value: str) -> None:
@@ -1056,13 +1254,15 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 if value == "first ":
                     agent.queue_message("answer differently", priority="high", kind="steer")
 
-            observer = RunObserver(
+            observer = observe(
                 on_reasoning=reasoning,
                 on_text=lambda value: observed.append(("text", value)),
                 on_synthetic_user=lambda entry: observed.append(("synthetic_user", entry["text"])),
             )
 
-            self.assertEqual(await agent.run("go", observer=observer, max_tool_rounds=3), "new answer")
+            self.assertEqual(
+                await agent.run("go", events=observer, max_tool_rounds=3), "new answer"
+            )
             self.assertEqual(
                 observed,
                 [
@@ -1073,7 +1273,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 ],
             )
             entries = agent.session.entries()
-            self.assertEqual([entry["type"] for entry in entries], ["user", "assistant", "user", "assistant"])
+            self.assertEqual(
+                [entry["type"] for entry in entries], ["user", "assistant", "user", "assistant"]
+            )
             self.assertEqual(entries[1].get("reasoning"), "first second")
             self.assertEqual(entries[1].get("text"), "")
             self.assertNotIn("warning", entries[1])
@@ -1105,7 +1307,11 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             [{"choices": [{"delta": {"content": "replacement"}}]}],
         ]
         with tempfile.TemporaryDirectory() as tmp:
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient(streams))
+            agent = create_agent(
+                config=False,
+                session=JsonlSession.load(Path(tmp) / "s.jsonl"),
+                client=FakeClient(streams),
+            )
             executed: list[str] = []
             observed: list[tuple[str, str]] = []
 
@@ -1119,13 +1325,17 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     agent.queue_message("replace it", priority="high", kind="steer")
 
             agent.add_tool("echo", echo)
-            observer = RunObserver(
+            observer = observe(
                 on_text=text_event,
-                on_tool_start=lambda call: observed.append(("tool_start", call["function"]["name"])),
+                on_tool_start=lambda call: observed.append(
+                    ("tool_start", call["function"]["name"])
+                ),
                 on_synthetic_user=lambda entry: observed.append(("synthetic_user", entry["text"])),
             )
 
-            self.assertEqual(await agent.run("go", observer=observer, max_tool_rounds=3), "replacement")
+            self.assertEqual(
+                await agent.run("go", events=observer, max_tool_rounds=3), "replacement"
+            )
             self.assertEqual(executed, [])
             self.assertEqual(
                 observed,
@@ -1137,7 +1347,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 ],
             )
             entries = agent.session.entries()
-            self.assertEqual([entry["type"] for entry in entries], ["user", "assistant", "user", "assistant"])
+            self.assertEqual(
+                [entry["type"] for entry in entries], ["user", "assistant", "user", "assistant"]
+            )
             self.assertEqual(entries[1].get("text"), "draft continues")
             self.assertNotIn("warning", entries[1])
             self.assertFalse(any(entry["type"] == "tool" for entry in entries))
@@ -1154,7 +1366,10 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                                         "index": 0,
                                         "id": "call_echo",
                                         "type": "function",
-                                        "function": {"name": "echo", "arguments": '{"text":"work"}'},
+                                        "function": {
+                                            "name": "echo",
+                                            "arguments": '{"text":"work"}',
+                                        },
                                     }
                                 ]
                             }
@@ -1169,7 +1384,11 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             ],
         ]
         with tempfile.TemporaryDirectory() as tmp:
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient(streams))
+            agent = create_agent(
+                config=False,
+                session=JsonlSession.load(Path(tmp) / "s.jsonl"),
+                client=FakeClient(streams),
+            )
             executed: list[str] = []
             observed: list[tuple[str, str]] = []
 
@@ -1179,15 +1398,17 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 return f"result:{text}"
 
             agent.add_tool("echo", echo)
-            observer = RunObserver(
-                on_tool_start=lambda call: observed.append(("tool_start", call["function"]["name"])),
+            observer = observe(
+                on_tool_start=lambda call: observed.append(
+                    ("tool_start", call["function"]["name"])
+                ),
                 on_tool_result=lambda call, result: observed.append(("tool_result", result)),
                 on_synthetic_user=lambda entry: observed.append(("synthetic_user", entry["text"])),
                 on_reasoning=lambda value: observed.append(("reasoning", value)),
                 on_text=lambda value: observed.append(("text", value)),
             )
 
-            self.assertEqual(await agent.run("go", observer=observer, max_tool_rounds=3), "done")
+            self.assertEqual(await agent.run("go", events=observer, max_tool_rounds=3), "done")
             self.assertEqual(executed, ["work"])
             self.assertEqual(
                 observed,
@@ -1253,7 +1474,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             [{"choices": [{"delta": {"content": "steered answer"}}]}],
         ]
         with tempfile.TemporaryDirectory() as tmp:
-            agent = Agent(
+            agent = create_agent(
+                config=False,
                 session=JsonlSession.load(Path(tmp) / "s.jsonl"),
                 client=FakeClient(streams),
             )
@@ -1267,15 +1489,13 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             def tool_delta(call, event):
                 observed_arguments.append(event["arguments_delta"])
                 if len(observed_arguments) == 1:
-                    agent.queue_message(
-                        "steer after complete call", priority="high", kind="steer"
-                    )
+                    agent.queue_message("steer after complete call", priority="high", kind="steer")
 
             agent.add_tool("echo", echo)
-            observer = RunObserver(on_tool_call_text=tool_delta)
+            observer = observe(on_tool_call_text=tool_delta)
 
             self.assertEqual(
-                await agent.run("go", observer=observer, max_tool_rounds=3),
+                await agent.run("go", events=observer, max_tool_rounds=3),
                 "steered answer",
             )
             self.assertEqual(observed_arguments, ['{"text":"', 'work"}'])
@@ -1304,7 +1524,10 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                                         "index": 0,
                                         "id": "call_echo",
                                         "type": "function",
-                                        "function": {"name": "echo", "arguments": '{"text":"work"}'},
+                                        "function": {
+                                            "name": "echo",
+                                            "arguments": '{"text":"work"}',
+                                        },
                                     }
                                 ]
                             }
@@ -1318,7 +1541,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         ]
         with tempfile.TemporaryDirectory() as tmp:
             client = FakeClient(streams)
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=client)
+            agent = create_agent(
+                config=False, session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=client
+            )
             executed: list[str] = []
             observed: list[tuple[str, str]] = []
 
@@ -1331,15 +1556,19 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 agent.queue_message("next request", kind="followup")
 
             agent.add_tool("echo", echo)
-            observer = RunObserver(
+            observer = observe(
                 on_reasoning=reasoning,
-                on_tool_start=lambda call: observed.append(("tool_start", call["function"]["name"])),
+                on_tool_start=lambda call: observed.append(
+                    ("tool_start", call["function"]["name"])
+                ),
                 on_tool_result=lambda call, result: observed.append(("tool_result", result)),
                 on_synthetic_user=lambda entry: observed.append(("synthetic_user", entry["text"])),
                 on_text=lambda value: observed.append(("text", value)),
             )
 
-            self.assertEqual(await agent.run("go", observer=observer, max_tool_rounds=4), "followup complete")
+            self.assertEqual(
+                await agent.run("go", events=observer, max_tool_rounds=4), "followup complete"
+            )
             self.assertEqual(executed, ["work"])
             self.assertEqual(
                 observed,
@@ -1360,10 +1589,18 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(entries[3].get("text"), "original complete")
             self.assertEqual(entries[4].get("text"), "next request")
             self.assertEqual(entries[4].get("kind"), "followup")
-            second_request_users = [message for message in client.stream_messages[1] if message["role"] == "user"]
-            third_request_users = [message for message in client.stream_messages[2] if message["role"] == "user"]
-            self.assertNotIn("next request", [message.get("content") for message in second_request_users])
-            self.assertIn("next request", [message.get("content") for message in third_request_users])
+            second_request_users = [
+                message for message in client.stream_messages[1] if message["role"] == "user"
+            ]
+            third_request_users = [
+                message for message in client.stream_messages[2] if message["role"] == "user"
+            ]
+            self.assertNotIn(
+                "next request", [message.get("content") for message in second_request_users]
+            )
+            self.assertIn(
+                "next request", [message.get("content") for message in third_request_users]
+            )
 
     async def test_tool_call_streams_argument_deltas(self):
         stream1 = [
@@ -1403,7 +1640,11 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             chunks: list[str] = []
             names: list[str] = []
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient([stream1, stream2]))
+            agent = create_agent(
+                config=False,
+                session=JsonlSession.load(Path(tmp) / "s.jsonl"),
+                client=FakeClient([stream1, stream2]),
+            )
 
             async def preview(script: str) -> str:
                 return f"ran {script}"
@@ -1413,15 +1654,21 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 names.append(event["tool_name"])
 
             agent.add_tool("preview", preview)
-            self.assertEqual(await agent.run("go", observer=RunObserver(on_tool_call_text=on_tool_call)), "done")
+            self.assertEqual(
+                await agent.run("go", events=observe(on_tool_call_text=on_tool_call)), "done"
+            )
             self.assertEqual(chunks, ['{"script":"ab', 'c"}'])
             self.assertEqual(names, ["preview", "preview"])
 
     async def test_generation_before_hook_can_replace_messages(self):
         with tempfile.TemporaryDirectory() as tmp:
             client = FakeClient()
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=client)
-            agent.hooks["generation"]["before"].append(lambda event, agent: event.value.update({"messages": []}))
+            agent = create_agent(
+                config=False, session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=client
+            )
+            agent.add_hook(
+                "generation.before", lambda event, agent: event.value.update({"messages": []})
+            )
 
             self.assertEqual(await agent.run("go"), "done")
             self.assertEqual(client.stream_messages[0], [])
@@ -1429,7 +1676,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
     async def test_generation_before_context_injections_are_reported(self):
         with tempfile.TemporaryDirectory() as tmp:
             client = FakeClient()
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=client)
+            agent = create_agent(
+                config=False, session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=client
+            )
 
             def hook(event, agent):
                 event.value["messages"][0]["content"] += "\n\n## Extra System\nhidden rule"
@@ -1437,22 +1686,28 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
             injections: list[dict[str, str]] = []
             agent.add_hook("generation.before", hook)
-            observer = RunObserver(
-                on_context_change=lambda before, after: injections.extend(context_injections(before, after))
+            observer = observe(
+                on_context_change=lambda before, after: injections.extend(
+                    context_injections(before, after)
+                )
             )
             self.assertEqual(
-                await agent.run("go", observer=observer),
+                await agent.run("go", events=observer),
                 "done",
             )
             self.assertEqual(injections[0]["role"], "system")
             self.assertIn("Extra System", injections[0]["content"])
-            self.assertEqual(injections[1], {"role": "user", "content": "injected продолжи", "change": "added"})
+            self.assertEqual(
+                injections[1], {"role": "user", "content": "injected продолжи", "change": "added"}
+            )
             self.assertEqual(client.stream_messages[0][-1]["content"], "injected продолжи")
 
     async def test_generation_before_hook_can_change_model_and_tools(self):
         with tempfile.TemporaryDirectory() as tmp:
             client = FakeClient()
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=client)
+            agent = create_agent(
+                config=False, session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=client
+            )
 
             def hook(event, agent):
                 event.value["model"] = "hook-model"
@@ -1466,19 +1721,27 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
     async def test_generation_after_hook_can_patch_assistant_before_save(self):
         stream = [{"choices": [{"delta": {"content": "original"}}]}]
         with tempfile.TemporaryDirectory() as tmp:
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient([stream]))
+            agent = create_agent(
+                config=False,
+                session=JsonlSession.load(Path(tmp) / "s.jsonl"),
+                client=FakeClient([stream]),
+            )
 
             def hook(event, agent):
                 event.value["assistant"]["text"] = "patched"
 
             agent.add_hook("generation.after", hook)
             self.assertEqual(await agent.run("go"), "patched")
-            assistant_entry = [entry for entry in agent.session.entries() if entry.get("type") == "assistant"][0]
+            assistant_entry = [
+                entry for entry in agent.session.entries() if entry.get("type") == "assistant"
+            ][0]
             self.assertEqual(assistant_entry["text"], "patched")
 
     async def test_response_hooks_can_patch_input_and_final_answer(self):
         with tempfile.TemporaryDirectory() as tmp:
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient())
+            agent = create_agent(
+                config=False, session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient()
+            )
 
             def before(event, agent):
                 event.value["text"] = "rewritten input"
@@ -1495,7 +1758,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_hook_can_interrupt_run(self):
         with tempfile.TemporaryDirectory() as tmp:
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient())
+            agent = create_agent(
+                config=False, session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient()
+            )
 
             def hook(event, agent):
                 event.interrupt("no generation")
@@ -1506,23 +1771,35 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_on_hook_reports_hook_execution(self):
         with tempfile.TemporaryDirectory() as tmp:
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient())
+            agent = create_agent(
+                config=False, session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient()
+            )
 
             def add_context(event, agent):
                 event.value["messages"].append({"role": "system", "content": "extra"})
 
             agent.add_hook("generation.before", add_context)
             notices: list[dict[str, Any]] = []
-            self.assertEqual(await agent.run("go", observer=RunObserver(on_hook=notices.append)), "done")
+            self.assertEqual(await agent.run("go", events=observe(on_hook=notices.append)), "done")
             self.assertEqual(
                 notices,
-                [{"target": "generation", "phase": "before", "reason": "user", "kind": "", "hook": "add_context"}],
+                [
+                    {
+                        "target": "generation",
+                        "phase": "before",
+                        "reason": "user",
+                        "kind": "",
+                        "hook": "add_context",
+                    }
+                ],
             )
 
     async def test_hook_notify_reaches_observer_but_never_model_context(self):
         with tempfile.TemporaryDirectory() as tmp:
             client = FakeClient()
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=client)
+            agent = create_agent(
+                config=False, session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=client
+            )
 
             def before_generation(event, agent):
                 event.notify("## Index ready\n\n- 42 files")
@@ -1535,7 +1812,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             agent.add_hook("generation.stream", during_generation)
             notifications: list[dict[str, Any]] = []
             self.assertEqual(
-                await agent.run("go", observer=RunObserver(on_notification=notifications.append)),
+                await agent.run("go", events=observe(on_notification=notifications.append)),
                 "done",
             )
             self.assertEqual(
@@ -1566,82 +1843,6 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("Stream checkpoint", model_payload)
             self.assertNotIn("Index ready", json.dumps(agent.session.entries(), ensure_ascii=False))
 
-    async def test_agent_can_load_extension_tool_and_replay_session_extension(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            ext = Path(tmp) / "ext.py"
-            ext.write_text(
-                textwrap.dedent(
-                    """
-                    def setup(agent):
-                        async def added():
-                            return "added"
-                        agent.tools["added"] = added
-                    """
-                ),
-                encoding="utf-8",
-            )
-            session_path = Path(tmp) / "s.jsonl"
-            agent = Agent(session=JsonlSession.load(session_path), client=FakeClient())
-            loader = as_tool("load_extension", agent.tools["load_extension"])
-            result = await loader(path=str(ext))
-            self.assertIn("Loaded extension", result)
-            self.assertIn("added", agent.tools)
-            self.assertEqual(len([entry for entry in agent.session.entries() if entry.get("type") == "extension"]), 1)
-
-            reloaded = Agent(session=JsonlSession.load(session_path), client=FakeClient())
-            self.assertIn("added", reloaded.tools)
-
-    async def test_agent_can_disable_persisted_extension_for_session(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            ext = Path(tmp) / "ext.py"
-            ext.write_text(
-                textwrap.dedent(
-                    """
-                    def setup(agent):
-                        async def added():
-                            return "added"
-                        agent.tools["added"] = added
-                    """
-                ),
-                encoding="utf-8",
-            )
-            session_path = Path(tmp) / "s.jsonl"
-            agent = Agent(session=JsonlSession.load(session_path), client=FakeClient())
-            await as_tool("load_extension", agent.tools["load_extension"])(path=str(ext))
-            self.assertIn("added", agent.tools)
-
-            result = await as_tool("disable_extension", agent.tools["disable_extension"])(path=str(ext))
-            self.assertIn("Disabled extension", result)
-            self.assertNotIn("added", agent.tools)
-            self.assertIn("load_extension", agent.tools)
-            self.assertIn("disable_extension", agent.tools)
-            self.assertEqual(
-                [entry.get("action") for entry in agent.session.entries() if entry.get("type") == "extension"],
-                ["enable", "disable"],
-            )
-
-            reloaded = Agent(session=JsonlSession.load(session_path), client=FakeClient())
-            self.assertNotIn("added", reloaded.tools)
-
-    async def test_reload_extensions_replays_without_duplicate_hooks(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            ext = Path(tmp) / "ext.py"
-            ext.write_text(
-                textwrap.dedent(
-                    """
-                    def setup(agent):
-                        def hook(event, agent):
-                            event.value["messages"].append({"role": "system", "content": "hooked"})
-                        agent.hooks["generation"]["before"].append(hook)
-                    """
-                ),
-                encoding="utf-8",
-            )
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient(), extensions=[str(ext)])
-            self.assertEqual(len(agent.hooks["generation"]["before"]), 1)
-            await as_tool("reload_extensions", agent.tools["reload_extensions"])()
-            self.assertEqual(len(agent.hooks["generation"]["before"]), 1)
-
     async def test_tool_call_loop_executes_extension_tool(self):
         stream1 = [
             {
@@ -1664,16 +1865,25 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         ]
         stream2 = [{"choices": [{"delta": {"content": "final answer"}}]}]
         with tempfile.TemporaryDirectory() as tmp:
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient([stream1, stream2]))
+            agent = create_agent(
+                config=False,
+                session=JsonlSession.load(Path(tmp) / "s.jsonl"),
+                client=FakeClient([stream1, stream2]),
+            )
 
             async def echo(text: str) -> str:
                 return f"echo:{text}"
 
-            agent.tools["echo"] = echo
+            agent.add_tool("echo", echo)
             result = await agent.run("go")
             self.assertEqual(result, "final answer")
             entries = agent.session.entries()
-            self.assertTrue(any(entry.get("type") == "tool" and entry.get("result") == "echo:hi" for entry in entries))
+            self.assertTrue(
+                any(
+                    entry.get("type") == "tool" and entry.get("result") == "echo:hi"
+                    for entry in entries
+                )
+            )
 
     async def test_default_run_has_no_tool_round_limit(self):
         streams = []
@@ -1689,7 +1899,10 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                                             "index": 0,
                                             "id": f"call_{index}",
                                             "type": "function",
-                                            "function": {"name": "echo", "arguments": f'{{"text":"{index}"}}'},
+                                            "function": {
+                                                "name": "echo",
+                                                "arguments": f'{{"text":"{index}"}}',
+                                            },
                                         }
                                     ]
                                 }
@@ -1701,14 +1914,20 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             )
         streams.append([{"choices": [{"delta": {"content": "finished"}}]}])
         with tempfile.TemporaryDirectory() as tmp:
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient(streams))
+            agent = create_agent(
+                config=False,
+                session=JsonlSession.load(Path(tmp) / "s.jsonl"),
+                client=FakeClient(streams),
+            )
 
             async def echo(text: str) -> str:
                 return f"echo:{text}"
 
-            agent.tools["echo"] = echo
+            agent.add_tool("echo", echo)
             self.assertEqual(await agent.run("go"), "finished")
-            tool_entries = [entry for entry in agent.session.entries() if entry.get("type") == "tool"]
+            tool_entries = [
+                entry for entry in agent.session.entries() if entry.get("type") == "tool"
+            ]
             self.assertEqual(len(tool_entries), 10)
 
     async def test_tool_call_stream_accepts_split_name_and_arguments(self):
@@ -1747,12 +1966,16 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         ]
         stream2 = [{"choices": [{"delta": {"content": "done"}}]}]
         with tempfile.TemporaryDirectory() as tmp:
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient([stream1, stream2]))
+            agent = create_agent(
+                config=False,
+                session=JsonlSession.load(Path(tmp) / "s.jsonl"),
+                client=FakeClient([stream1, stream2]),
+            )
 
             async def echo(text: str) -> str:
                 return f"echo:{text}"
 
-            agent.tools["echo"] = echo
+            agent.add_tool("echo", echo)
             result = await agent.run("go")
             self.assertEqual(result, "done")
             entries = agent.session.entries()
@@ -1798,9 +2021,15 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         stream2 = [{"choices": [{"delta": {"content": "done"}}]}]
         with tempfile.TemporaryDirectory() as tmp:
             chunks: list[str] = []
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient([stream1, stream2]))
-            observer = RunObserver(on_tool_call_text=lambda call, event: chunks.append(event["arguments_delta"]))
-            result = await agent.run("go", observer=observer)
+            agent = create_agent(
+                config=False,
+                session=JsonlSession.load(Path(tmp) / "s.jsonl"),
+                client=FakeClient([stream1, stream2]),
+            )
+            observer = observe(
+                on_tool_call_text=lambda call, event: chunks.append(event["arguments_delta"])
+            )
+            result = await agent.run("go", events=observer)
             self.assertEqual(result, "done")
             self.assertEqual(chunks, ['{"command":"printf ', 'hello\\nworld"}'])
 
@@ -1826,21 +2055,28 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         stream2 = [{"choices": [{"delta": {"content": "done"}}]}]
         with tempfile.TemporaryDirectory() as tmp:
             session = JsonlSession.load(Path(tmp) / "s.jsonl")
-            agent = Agent(session=session, client=FakeClient([stream1, stream2]))
+            agent = create_agent(
+                config=False, session=session, client=FakeClient([stream1, stream2])
+            )
 
             async def echo(text: str) -> str:
                 return f"echo:{text}"
 
-            agent.tools["echo"] = echo
+            agent.add_tool("echo", echo)
             self.assertEqual(await agent.run("go"), "done")
-            assistant_entry = [entry for entry in session.entries() if entry.get("type") == "assistant" and entry.get("tool_calls")][0]
+            assistant_entry = [
+                entry
+                for entry in session.entries()
+                if entry.get("type") == "assistant" and entry.get("tool_calls")
+            ][0]
             tool_entry = [entry for entry in session.entries() if entry.get("type") == "tool"][0]
-            self.assertEqual(assistant_entry["tool_calls"][0]["id"], "call_0")
-            self.assertEqual(tool_entry["tool_call_id"], "call_0")
+            call_id = assistant_entry["tool_calls"][0]["id"]
+            self.assertRegex(call_id, r"^call_[0-9a-f]{32}_0$")
+            self.assertEqual(tool_entry["tool_call_id"], call_id)
 
             rebuilt = agent.build_context()
             tool_message = [message for message in rebuilt if message["role"] == "tool"][0]
-            self.assertEqual(tool_message["tool_call_id"], "call_0")
+            self.assertEqual(tool_message["tool_call_id"], call_id)
 
     async def test_reasoning_stream_uses_callback_and_not_final_text(self):
         stream = [
@@ -1852,17 +2088,25 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             reasoning_chunks = []
             text_chunks = []
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient([stream]))
+            agent = create_agent(
+                config=False,
+                session=JsonlSession.load(Path(tmp) / "s.jsonl"),
+                client=FakeClient([stream]),
+            )
 
-            observer = RunObserver(on_text=text_chunks.append, on_reasoning=reasoning_chunks.append)
-            result = await agent.run("go", observer=observer)
+            observer = observe(on_text=text_chunks.append, on_reasoning=reasoning_chunks.append)
+            result = await agent.run("go", events=observer)
             self.assertEqual(reasoning_chunks, ["think ", "more ", "done"])
             self.assertEqual(text_chunks, ["answer"])
             self.assertEqual(result, "answer")
-            assistant_entry = [entry for entry in agent.session.entries() if entry.get("type") == "assistant"][0]
+            assistant_entry = [
+                entry for entry in agent.session.entries() if entry.get("type") == "assistant"
+            ][0]
             self.assertEqual(assistant_entry["text"], "answer")
             self.assertEqual(assistant_entry["reasoning"], "think more done")
-            assistant_message = [message for message in agent.build_context() if message["role"] == "assistant"][0]
+            assistant_message = [
+                message for message in agent.build_context() if message["role"] == "assistant"
+            ][0]
             self.assertEqual(assistant_message["content"], "answer")
             self.assertNotIn("reasoning", assistant_message)
 
@@ -1877,7 +2121,10 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                                     "index": 0,
                                     "id": "call_1",
                                     "type": "function",
-                                    "function": {"name": "echo", "arguments": '{"text":"original"}'},
+                                    "function": {
+                                        "name": "echo",
+                                        "arguments": '{"text":"original"}',
+                                    },
                                 }
                             ]
                         }
@@ -1888,7 +2135,11 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         ]
         stream2 = [{"choices": [{"delta": {"content": "done"}}]}]
         with tempfile.TemporaryDirectory() as tmp:
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient([stream1, stream2]))
+            agent = create_agent(
+                config=False,
+                session=JsonlSession.load(Path(tmp) / "s.jsonl"),
+                client=FakeClient([stream1, stream2]),
+            )
 
             async def echo(text: str) -> str:
                 return f"echo:{text}"
@@ -1902,14 +2153,16 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
             def check_tool_result(event, agent):
                 self.assertEqual(parse_tool_arguments(event.value["call"]), {"text": "rewritten"})
-                event.value["result"] += ":after"
+                event.value["result"].text += ":after"
 
-            agent.tools["echo"] = echo
-            agent.hooks["tool"]["before"].append(rewrite_call)
-            agent.hooks["tool"]["after"].append(check_tool_result)
+            agent.add_tool("echo", echo)
+            agent.add_hook("tool.before", rewrite_call)
+            agent.add_hook("tool.after", check_tool_result)
             self.assertEqual(await agent.run("go"), "done")
 
-            tool_entry = [entry for entry in agent.session.entries() if entry.get("type") == "tool"][0]
+            tool_entry = [
+                entry for entry in agent.session.entries() if entry.get("type") == "tool"
+            ][0]
             self.assertEqual(tool_entry["args"], {"text": "rewritten"})
             self.assertEqual(tool_entry["result"], "echo:rewritten:after")
             self.assertFalse(tool_entry["is_error"])
@@ -1936,7 +2189,11 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         ]
         stream2 = [{"choices": [{"delta": {"content": "done"}}]}]
         with tempfile.TemporaryDirectory() as tmp:
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient([stream1, stream2]))
+            agent = create_agent(
+                config=False,
+                session=JsonlSession.load(Path(tmp) / "s.jsonl"),
+                client=FakeClient([stream1, stream2]),
+            )
 
             async def fail() -> ToolResult:
                 return ToolResult("failed cleanly", is_error=True, meta={"code": "E_TEST"})
@@ -1944,18 +2201,20 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             agent.add_tool("fail", fail)
             results = []
             details = []
-            observer = RunObserver(
+            observer = observe(
                 on_tool_result=lambda call, result: results.append(result),
                 on_tool_result_detail=lambda call, result: details.append(result),
             )
-            self.assertEqual(await agent.run("go", observer=observer), "done")
+            self.assertEqual(await agent.run("go", events=observer), "done")
             self.assertEqual(results, ["failed cleanly"])
             self.assertEqual(len(details), 1)
             self.assertIsInstance(details[0], ToolResult)
             self.assertEqual(details[0].text, "failed cleanly")
             self.assertTrue(details[0].is_error)
             self.assertEqual(details[0].meta, {"code": "E_TEST"})
-            tool_entry = [entry for entry in agent.session.entries() if entry.get("type") == "tool"][0]
+            tool_entry = [
+                entry for entry in agent.session.entries() if entry.get("type") == "tool"
+            ][0]
             self.assertEqual(tool_entry["result"], "failed cleanly")
             self.assertTrue(tool_entry["is_error"])
             self.assertEqual(tool_entry["meta"], {"code": "E_TEST"})
@@ -1971,7 +2230,10 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                                     "index": 0,
                                     "id": "call_1",
                                     "type": "function",
-                                    "function": {"name": "write", "arguments": '{"path":"x","content":"unterminated'},
+                                    "function": {
+                                        "name": "write",
+                                        "arguments": '{"path":"x","content":"unterminated',
+                                    },
                                 }
                             ]
                         }
@@ -1983,7 +2245,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         stream2 = [{"choices": [{"delta": {"content": "recovered"}}]}]
         with tempfile.TemporaryDirectory() as tmp:
             client = FakeClient([stream1, stream2])
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=client)
+            agent = create_agent(
+                config=False, session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=client
+            )
             calls: list[dict[str, Any]] = []
 
             async def write(path: str, content: str) -> str:
@@ -1994,16 +2258,25 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
             self.assertEqual(await agent.run("go"), "recovered")
             self.assertEqual(calls, [])
-            assistant_entry = [entry for entry in agent.session.entries() if entry.get("type") == "assistant"][0]
+            assistant_entry = [
+                entry for entry in agent.session.entries() if entry.get("type") == "assistant"
+            ][0]
             safe_args = json.loads(assistant_entry["tool_calls"][0]["function"]["arguments"])
             self.assertTrue(safe_args["_miki_invalid_tool_call"])
-            self.assertEqual(assistant_entry["invalid_tool_calls"][0]["raw_arguments"], '{"path":"x","content":"unterminated')
-            tool_entry = [entry for entry in agent.session.entries() if entry.get("type") == "tool"][0]
+            self.assertEqual(
+                assistant_entry["invalid_tool_calls"][0]["raw_arguments"],
+                '{"path":"x","content":"unterminated',
+            )
+            tool_entry = [
+                entry for entry in agent.session.entries() if entry.get("type") == "tool"
+            ][0]
             self.assertTrue(tool_entry["is_error"])
             self.assertTrue(tool_entry["meta"]["invalid_tool_arguments"])
             self.assertIn("was not executed", tool_entry["result"])
 
-            assistant_messages = [message for message in client.stream_messages[1] if message["role"] == "assistant"]
+            assistant_messages = [
+                message for message in client.stream_messages[1] if message["role"] == "assistant"
+            ]
             json.loads(assistant_messages[0]["tool_calls"][0]["function"]["arguments"])
 
     async def test_tool_callbacks_see_rewritten_call_and_final_result(self):
@@ -2017,7 +2290,10 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                                     "index": 0,
                                     "id": "call_1",
                                     "type": "function",
-                                    "function": {"name": "echo", "arguments": '{"text":"original"}'},
+                                    "function": {
+                                        "name": "echo",
+                                        "arguments": '{"text":"original"}',
+                                    },
                                 }
                             ]
                         }
@@ -2028,7 +2304,11 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         ]
         stream2 = [{"choices": [{"delta": {"content": "done"}}]}]
         with tempfile.TemporaryDirectory() as tmp:
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient([stream1, stream2]))
+            agent = create_agent(
+                config=False,
+                session=JsonlSession.load(Path(tmp) / "s.jsonl"),
+                client=FakeClient([stream1, stream2]),
+            )
             starts = []
             results = []
 
@@ -2042,16 +2322,23 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 updated["function"]["arguments"] = '{"text":"rewritten"}'
                 event.value["call"] = updated
 
-            agent.tools["echo"] = echo
-            agent.hooks["tool"]["before"].append(rewrite_call)
-            agent.hooks["tool"]["after"].append(lambda event, agent: event.value.update({"result": event.value["result"] + ":after"}))
-            observer = RunObserver(
+            agent.add_tool("echo", echo)
+            agent.add_hook("tool.before", rewrite_call)
+            agent.add_hook(
+                "tool.after",
+                lambda event, agent: event.value.update(
+                    {"result": event.value["result"].text + ":after"}
+                ),
+            )
+            observer = observe(
                 on_tool_start=lambda call: starts.append(parse_tool_arguments(call)),
-                on_tool_result=lambda call, result: results.append((parse_tool_arguments(call), result)),
+                on_tool_result=lambda call, result: results.append(
+                    (parse_tool_arguments(call), result)
+                ),
             )
             await agent.run(
                 "go",
-                observer=observer,
+                events=observer,
             )
             self.assertEqual(starts, [{"text": "rewritten"}])
             self.assertEqual(results, [({"text": "rewritten"}, "echo:rewritten:after")])
@@ -2081,16 +2368,22 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         ]
         stream2 = [{"choices": [{"delta": {"content": "done"}}]}]
         with tempfile.TemporaryDirectory() as tmp:
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient([stream1, stream2]))
+            agent = create_agent(
+                config=False,
+                session=JsonlSession.load(Path(tmp) / "s.jsonl"),
+                client=FakeClient([stream1, stream2]),
+            )
             events = []
-            observer = RunObserver(
-                on_tool_output=lambda call, text, stream_name: events.append(("output", stream_name, text)),
+            observer = observe(
+                on_tool_output=lambda call, text, stream_name: events.append(
+                    ("output", stream_name, text)
+                ),
                 on_tool_result=lambda call, result: events.append(("result", result)),
             )
 
             await agent.run(
                 "go",
-                observer=observer,
+                events=observer,
             )
 
             self.assertLess(
@@ -2124,16 +2417,25 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         ]
         stream2 = [{"choices": [{"delta": {"content": "done"}}]}]
         with tempfile.TemporaryDirectory() as tmp:
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient([stream1, stream2]))
+            agent = create_agent(
+                config=False,
+                session=JsonlSession.load(Path(tmp) / "s.jsonl"),
+                client=FakeClient([stream1, stream2]),
+            )
 
             async def explode() -> str:
                 raise AssertionError("blocked tool should not execute")
 
-            agent.tools["explode"] = explode
-            agent.hooks["tool"]["before"].append(lambda event, agent: event.value.update({"result": "blocked by hook"}))
+            agent.add_tool("explode", explode)
+            agent.add_hook(
+                "tool.before",
+                lambda event, agent: event.value.update({"result": "blocked by hook"}),
+            )
             self.assertEqual(await agent.run("go"), "done")
 
-            tool_entry = [entry for entry in agent.session.entries() if entry.get("type") == "tool"][0]
+            tool_entry = [
+                entry for entry in agent.session.entries() if entry.get("type") == "tool"
+            ][0]
             self.assertEqual(tool_entry["name"], "explode")
             self.assertEqual(tool_entry["result"], "blocked by hook")
 
@@ -2159,16 +2461,22 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         ]
         stream2 = [{"choices": [{"delta": {"content": "done"}}]}]
         with tempfile.TemporaryDirectory() as tmp:
-            agent = Agent(session=JsonlSession.load(Path(tmp) / "s.jsonl"), client=FakeClient([stream1, stream2]))
+            agent = create_agent(
+                config=False,
+                session=JsonlSession.load(Path(tmp) / "s.jsonl"),
+                client=FakeClient([stream1, stream2]),
+            )
 
             async def echo(text: str) -> str:
                 return f"echo:{text}"
 
-            agent.tools["echo"] = echo
-            agent.hooks["tool"]["after"].append(lambda event, agent: event.value.update({"result": ""}))
+            agent.add_tool("echo", echo)
+            agent.add_hook("tool.after", lambda event, agent: event.value.update({"result": ""}))
             self.assertEqual(await agent.run("go"), "done")
 
-            tool_entry = [entry for entry in agent.session.entries() if entry.get("type") == "tool"][0]
+            tool_entry = [
+                entry for entry in agent.session.entries() if entry.get("type") == "tool"
+            ][0]
             self.assertEqual(tool_entry["result"], "")
 
     async def test_compaction_returns_string_summary_entry_and_hooks_can_patch(self):
@@ -2176,12 +2484,17 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             session = JsonlSession.load(Path(tmp) / "s.jsonl")
             for i in range(6):
                 session.append({"type": "user", "text": f"entry {i}"})
-            agent = Agent(session=session, client=FakeClient(completion="compact summary"), keep_last=2)
+            agent = create_agent(
+                config=False,
+                session=session,
+                client=FakeClient(completion="compact summary"),
+                keep_last=2,
+            )
 
             async def patch_compact(event, agent):
                 event.value["entry"]["summary"] += "\npatched"
 
-            agent.hooks["compact"]["after"].append(patch_compact)
+            agent.add_hook("compact.after", patch_compact)
             compacted = await agent.maybe_compact("manual", force=True)
             self.assertTrue(compacted)
             compact = session.latest_compact()
@@ -2194,7 +2507,12 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             session = JsonlSession.load(Path(tmp) / "s.jsonl")
             for i in range(4):
                 session.append({"type": "user", "text": f"entry {i}"})
-            agent = Agent(session=session, client=FakeClient(completion="compact summary"), keep_last=1)
+            agent = create_agent(
+                config=False,
+                session=session,
+                client=FakeClient(completion="compact summary"),
+                keep_last=1,
+            )
 
             def skip(event, agent):
                 event.value["run"] = False
@@ -2208,14 +2526,19 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             session = JsonlSession.load(Path(tmp) / "s.jsonl")
             for i in range(4):
                 session.append({"type": "user", "text": f"entry {i}"})
-            agent = Agent(session=session, client=FakeClient(completion="compact summary"), keep_last=1)
+            agent = create_agent(
+                config=False,
+                session=session,
+                client=FakeClient(completion="compact summary"),
+                keep_last=1,
+            )
 
             def clear_summary(event, agent):
                 updated = dict(event.value["entry"])
                 updated["summary"] = ""
                 event.value["entry"] = updated
 
-            agent.hooks["compact"]["after"].append(clear_summary)
+            agent.add_hook("compact.after", clear_summary)
             self.assertTrue(await agent.maybe_compact("manual", force=True))
             self.assertEqual(session.latest_compact()["summary"], "")
 
@@ -2228,12 +2551,15 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             session = JsonlSession.load(Path(tmp) / "s.jsonl")
             for i in range(4):
                 session.append({"type": "user", "text": f"entry {i}"})
-            agent = Agent(session=session, client=FakeClient(), keep_last=1)
+            agent = create_agent(config=False, session=session, client=FakeClient(), keep_last=1)
             agent.compaction_adapter = UnexpectedAdapter()
 
             async def custom_compact(agent, session, reason):
                 self.assertEqual(reason, "manual")
-                self.assertEqual([entry["text"] for entry in session.active_entries()], [f"entry {i}" for i in range(4)])
+                self.assertEqual(
+                    [entry["text"] for entry in session.active_entries()],
+                    [f"entry {i}" for i in range(4)],
+                )
                 return "custom summary"
 
             agent.compact = custom_compact
@@ -2247,11 +2573,13 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             session = JsonlSession.load(Path(tmp) / "s.jsonl")
             session.append({"type": "user", "text": "oldest goal"})
-            session.append({"type": "compact", "first_kept": 1, "summary": "Previous durable summary"})
+            session.append(
+                {"type": "compact", "first_kept": 1, "summary": "Previous durable summary"}
+            )
             session.append({"type": "user", "text": "new fact"})
             session.append({"type": "assistant", "text": "recent state"})
             client = FakeClient(completion="Goal\nKeep working")
-            agent = Agent(session=session, client=client, keep_last=1)
+            agent = create_agent(config=False, session=session, client=client, keep_last=1)
             old, keep = agent.split_for_compaction("manual")
             expected_prefix = agent.build_context(entries=old)
 
@@ -2265,7 +2593,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Previous durable summary", messages[1]["content"])
             self.assertIn("new fact", messages[2]["content"])
             self.assertNotIn("recent state", json.dumps(messages, ensure_ascii=False))
-            self.assertIn("Condense the supplied session prefix into durable working memory", instruction)
+            self.assertIn(
+                "Condense the supplied session prefix into durable working memory", instruction
+            )
             self.assertIn("remaining work", instruction)
             self.assertIn("newest 1 session entries", instruction)
             self.assertEqual(client.complete_tool_choices[0], "none")
@@ -2275,11 +2605,17 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             session = JsonlSession.load(Path(tmp) / "s.jsonl")
             session.append({"type": "compact", "first_kept": 0, "summary": "previous summary"})
-            session.append({"type": "code_goal", "action": "account", "goal": {"objective": "internal goal state"}})
+            session.append(
+                {
+                    "type": "code_goal",
+                    "action": "account",
+                    "goal": {"objective": "internal goal state"},
+                }
+            )
             for i in range(4):
                 session.append({"type": "user", "text": f"entry {i}"})
             client = FakeClient(completion="")
-            agent = Agent(session=session, client=client, keep_last=1)
+            agent = create_agent(config=False, session=session, client=client, keep_last=1)
 
             self.assertTrue(await agent.maybe_compact("manual", force=True))
             summary = session.latest_compact()["summary"]
@@ -2297,7 +2633,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             for i in range(4):
                 session.append({"type": "user", "text": f"entry {i}"})
             client = FakeClient(completions=["", "summary after retry"])
-            agent = Agent(session=session, client=client, keep_last=1)
+            agent = create_agent(config=False, session=session, client=client, keep_last=1)
 
             self.assertTrue(await agent.maybe_compact("manual", force=True))
             self.assertEqual(session.latest_compact()["summary"], "summary after retry")
@@ -2318,7 +2654,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                             "type": "function",
                             "function": {
                                 "name": "write",
-                                "arguments": json.dumps({"path": "big.txt", "content": long_content}),
+                                "arguments": json.dumps(
+                                    {"path": "big.txt", "content": long_content}
+                                ),
                             },
                         }
                     ],
@@ -2334,7 +2672,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 }
             )
             session.append({"type": "user", "text": "recent"})
-            agent = Agent(session=session, client=FakeClient(completion=""), keep_last=1)
+            agent = create_agent(
+                config=False, session=session, client=FakeClient(completion=""), keep_last=1
+            )
 
             self.assertTrue(await agent.maybe_compact("manual", force=True))
             summary = session.latest_compact()["summary"]
@@ -2349,7 +2689,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             session.append({"type": "user", "text": "older-" + ("x" * 20_000)})
             session.append({"type": "assistant", "text": "NEWEST-CRITICAL-DETAIL"})
             session.append({"type": "user", "text": "retained tail"})
-            agent = Agent(
+            agent = create_agent(
+                config=False,
                 session=session,
                 client=FakeClient(completion=""),
                 keep_last=1,
@@ -2370,18 +2711,17 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             session = JsonlSession.load(Path(tmp) / "s.jsonl")
             for i in range(4):
                 session.append({"type": "user", "text": f"entry {i}"})
-            client = FakeClient(
-                streams=[
-                    [
-                        {"choices": [{"delta": {"reasoning_content": "summary from reasoning"}}]},
-                    ]
-                ],
-                completion="",
-            )
-            agent = Agent(session=session, client=client, keep_last=1)
-            observer = RunObserver(on_compaction_reasoning=lambda text: None)
 
-            self.assertTrue(await agent.maybe_compact("manual", force=True, observer=observer))
+            class ReasoningClient(FakeClient):
+                async def stream_chat(self, messages, **kwargs):
+                    self.assert_independent = kwargs["independent"]
+                    yield {"choices": [{"delta": {"reasoning_content": "summary from reasoning"}}]}
+
+            client = ReasoningClient()
+            agent = create_agent(config=False, session=session, client=client, keep_last=1)
+            observer = observe(on_compaction_reasoning=lambda text: None)
+
+            self.assertTrue(await agent.maybe_compact("manual", force=True, events=observer))
             self.assertEqual(session.latest_compact()["summary"], "summary from reasoning")
 
     async def test_default_compactor_preserves_model_visible_tool_output_in_prefix(self):
@@ -2401,10 +2741,18 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     ],
                 }
             )
-            session.append({"type": "tool", "tool_call_id": "call_1", "name": "sh", "args": {"command": "big"}, "result": long_result})
+            session.append(
+                {
+                    "type": "tool",
+                    "tool_call_id": "call_1",
+                    "name": "sh",
+                    "args": {"command": "big"},
+                    "result": long_result,
+                }
+            )
             session.append({"type": "user", "text": "recent"})
             client = FakeClient(completion="summary")
-            agent = Agent(session=session, client=client, keep_last=1)
+            agent = create_agent(config=False, session=session, client=client, keep_last=1)
 
             self.assertTrue(await agent.maybe_compact("manual", force=True))
             prompt = json.dumps(client.complete_messages[0], ensure_ascii=False)
@@ -2420,7 +2768,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             for i in range(4):
                 session.append({"type": "user", "text": f"entry {i}"})
             client = FakeClient(completions=["x" * 3_000, "short repaired summary"])
-            agent = Agent(session=session, client=client, keep_last=1, context_window=1_000)
+            agent = create_agent(
+                config=False, session=session, client=client, keep_last=1, context_window=1_000
+            )
 
             self.assertTrue(await agent.maybe_compact("manual", force=True))
             compact = session.latest_compact()
@@ -2433,7 +2783,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(client.complete_messages), 1)
             self.assertEqual(client.complete_tool_choices, ["none"])
 
-    async def test_default_compactor_caps_generated_output_and_omits_uncached_tools_for_other_model(self):
+    async def test_default_compactor_caps_generated_output_and_omits_uncached_tools_for_other_model(
+        self,
+    ):
         class UnexpectedAdapter:
             def __init__(self):
                 self.calls = 0
@@ -2450,7 +2802,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             for i in range(4):
                 session.append({"type": "user", "text": f"entry {i}"})
             client = FakeClient(completion="bounded summary")
-            agent = Agent(
+            agent = create_agent(
+                config=False,
                 session=session,
                 client=client,
                 keep_last=1,
@@ -2484,7 +2837,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             for index in range(4):
                 session.append({"type": "user", "text": f"entry {index}"})
             client = LegacyNamedClient(completion="portable summary")
-            agent = Agent(session=session, client=client, keep_last=1)
+            agent = create_agent(config=False, session=session, client=client, keep_last=1)
 
             self.assertIsNone(agent.compaction_adapter)
             self.assertTrue(await agent.maybe_compact("manual", force=True))
@@ -2526,7 +2879,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 for index in range(4):
                     session.append({"type": "user", "text": f"entry {index}"})
                 client = FakeClient(completion="portable summary")
-                agent = Agent(
+                agent = create_agent(
+                    config=False,
                     api=provider.id,
                     session=session,
                     client=client,
@@ -2617,7 +2971,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 )
                 session.append({"type": "user", "text": "latest instruction"})
                 client = NativeClient()
-                agent = Agent(
+                agent = create_agent(
+                    config=False,
                     api=provider.id,
                     session=session,
                     client=client,
@@ -2659,7 +3014,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 reloaded = JsonlSession.load(session.path)
                 reloaded.append({"type": "assistant", "text": "post-checkpoint answer"})
                 reloaded.append({"type": "user", "text": "second turn"})
-                reloaded_context = Agent(
+                reloaded_context = create_agent(
+                    config=False,
                     api=provider.id,
                     session=reloaded,
                     client=client,
@@ -2747,7 +3103,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     }
                 )
                 client = RejectingCheckpointClient()
-                agent = Agent(
+                agent = create_agent(
+                    config=False,
                     api=provider.id,
                     session=session,
                     client=client,
@@ -2761,9 +3118,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     [message["role"] for message in client.stream_messages[0]],
                     ["system", "user", "assistant", "user"],
                 )
-                self.assertEqual(
-                    client.stream_messages[0][1]["content"], "retained request"
-                )
+                self.assertEqual(client.stream_messages[0][1]["content"], "retained request")
                 self.assertIn("provider_state", client.stream_messages[0][2])
                 self.assertEqual(client.stream_messages[0][3]["content"], "new request")
                 self.assertEqual(
@@ -2805,9 +3160,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
             async def compact(self, request):
                 self.client.compact_messages.append(request.messages)
-                return ProviderCompactionResult(
-                    checkpoint={"checkpoint_kind": "overflow-test"}
-                )
+                return ProviderCompactionResult(checkpoint={"checkpoint_kind": "overflow-test"})
 
         provider = Provider(
             "test-overflow-compaction",
@@ -2846,7 +3199,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 )
                 session.append({"type": "user", "text": "continue"})
                 client = NativeClient()
-                agent = Agent(
+                agent = create_agent(
+                    config=False,
                     api=provider.id,
                     session=session,
                     client=client,
@@ -2870,7 +3224,13 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             session = JsonlSession.load(Path(tmp) / "s.jsonl")
             for i in range(4):
                 session.append({"type": "user", "text": f"entry {i}"})
-            agent = Agent(session=session, client=FakeClient(), keep_last=1, context_window=1_000)
+            agent = create_agent(
+                config=False,
+                session=session,
+                client=FakeClient(),
+                keep_last=1,
+                context_window=1_000,
+            )
 
             async def custom_compact(agent, session, reason):
                 return "x" * 3_000
@@ -2878,7 +3238,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             agent.compact = custom_compact
             self.assertTrue(await agent.maybe_compact("manual", force=True))
             summary = session.latest_compact()["summary"]
-            self.assertLessEqual(len(summary.encode("utf-8")), agent.compaction_summary_limit("manual"))
+            self.assertLessEqual(
+                len(summary.encode("utf-8")), agent.compaction_summary_limit("manual")
+            )
             self.assertIn("truncated", summary)
 
     async def test_context_overflow_compacts_and_retries_same_turn(self):
@@ -2893,7 +3255,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 ],
                 completion="overflow summary",
             )
-            agent = Agent(session=session, client=client, keep_last=6)
+            agent = create_agent(config=False, session=session, client=client, keep_last=6)
             result = await agent.run("current")
             self.assertEqual(result, "after retry")
             entries = session.entries()

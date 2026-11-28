@@ -1,1 +1,0 @@
-"""Bundled model preset files."""

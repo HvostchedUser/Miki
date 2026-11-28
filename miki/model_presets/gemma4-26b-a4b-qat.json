@@ -1,8 +1,0 @@
-{
-  "name": "gemma4-26b-a4b-qat",
-  "api": "starlight",
-  "base_url": "http://127.0.0.1:18100/starlight/v1",
-  "model": "gemma4-26b-a4b-qat:vision",
-  "reasoning_history": "current_turn",
-  "reasoning_field": "reasoning_content"
-}

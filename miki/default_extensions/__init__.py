@@ -1,1 +1,1 @@
-"""Default extensions loaded by every Miki agent."""
+"""Extensions shipped with Miki."""

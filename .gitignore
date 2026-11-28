@@ -14,10 +14,4 @@ venv/
 dist/
 build/
 *.egg-info/
-
-# Local research material is not part of the distributed project.
-research/
-
-# Local design notes and experimental extension pack are not distributed.
-MIKI_DESIGN.md
-Extensions/
+node_modules/

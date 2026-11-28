@@ -10,11 +10,13 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from miki import Agent
+from miki import Event, create_agent
 
 
 async def main() -> int:
-    parser = argparse.ArgumentParser(description="Smoke test Miki against a real OpenAI-compatible server.")
+    parser = argparse.ArgumentParser(
+        description="Smoke test Miki against a real OpenAI-compatible server."
+    )
     parser.add_argument("prompt", nargs="?", default="Reply with exactly: miki-ok")
     parser.add_argument("--base-url", default=None)
     parser.add_argument("--api-key", default=None)
@@ -23,15 +25,28 @@ async def main() -> int:
 
     with tempfile.TemporaryDirectory() as tmp:
         session = Path(tmp) / "smoke.jsonl"
-        agent = Agent(base_url=args.base_url, api_key=args.api_key, model=args.model, session=session)
+        agent = create_agent(
+            config=False,
+            session=session,
+            **{
+                name: value
+                for name, value in vars(args).items()
+                if name != "prompt" and value is not None
+            },
+        )
 
         chunks: list[str] = []
 
-        async def on_text(text: str) -> None:
-            chunks.append(text)
-            print(text, end="", flush=True)
+        async def on_event(event: Event) -> None:
+            if event.kind == "text":
+                text = event.data["text"]
+                chunks.append(text)
+                print(text, end="", flush=True)
 
-        await agent.run(args.prompt, on_text=on_text)
+        try:
+            await agent.run(args.prompt, events=on_event)
+        finally:
+            await agent.aclose()
         print()
         print(f"session={session}")
         print(f"entries={len(agent.session.entries())}")

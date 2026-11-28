@@ -55,7 +55,9 @@ def as_tool(name: str, value: Tool | Callable[..., Any]) -> Tool:
     )
 
 
-def normalize_tool_result(value: Any, is_error: bool = False, meta: dict[str, Any] | None = None) -> ToolResult:
+def normalize_tool_result(
+    value: Any, is_error: bool = False, meta: dict[str, Any] | None = None
+) -> ToolResult:
     if isinstance(value, ToolResult):
         return ToolResult(
             text=truncate_text(str(value.text)),
@@ -93,7 +95,9 @@ def accepts_on_output(func: Callable[..., Any]) -> bool:
         return False
     if "on_output" in signature.parameters:
         return True
-    return any(parameter.kind == parameter.VAR_KEYWORD for parameter in signature.parameters.values())
+    return any(
+        parameter.kind == parameter.VAR_KEYWORD for parameter in signature.parameters.values()
+    )
 
 
 def accepts_tool_context(func: Callable[..., Any]) -> bool:
@@ -155,7 +159,9 @@ def parse_tool_arguments_strict(call: dict[str, Any]) -> dict[str, Any]:
     except json.JSONDecodeError as exc:
         raise ValueError(f"invalid JSON tool arguments: {exc.msg} at char {exc.pos}") from exc
     if not isinstance(parsed, dict):
-        raise ValueError(f"invalid JSON tool arguments: expected object, got {type(parsed).__name__}")
+        raise ValueError(
+            f"invalid JSON tool arguments: expected object, got {type(parsed).__name__}"
+        )
     return parsed
 
 

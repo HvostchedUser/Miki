@@ -1,41 +1,41 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
-import importlib
-import importlib.util
 import inspect
 import os
-import sys
-import time
 import uuid
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import ModuleType
-from typing import Any, Awaitable, Callable, Mapping
+from typing import Any, Callable, Mapping
 
 from .client import (
     APPROXIMATE_IMAGE_TOKENS,
-    APIError,
-    DEFAULT_BASE_URL,
     DEFAULT_CONTEXT_WINDOW,
-    DEFAULT_MODEL,
-    OpenAIClient,
-    context_window_from_model_metadata,
     is_context_overflow_error,
     messages_for_token_count,
 )
-from .common import json_dumps, maybe_await, positive_int, truncate_text
+from .common import (
+    json_dumps,
+    maybe_await,
+    positive_int,
+    rough_text_tokens,
+    truncate_text,
+)
 from .compaction import CompactionResult, default_compact
+from .components import HOOKS, Components, ExtensionScope
+from .events import Events
+from .extensions import load_extension, resolve_extension
+from .model import ModelClient, reasoning_text_from_delta
 from .provider_compaction import (
     ProviderCompactionRequest,
     ProviderCompactionResult,
 )
-from .presets import DEFAULT_MODEL_PRESET, ModelPreset, REASONING_HISTORY_MODES, load_model_preset
-from .providers import create_provider_client, get_provider, provider_ids
-from .session import JsonlSession, orphan_tool_content, resolve_session_path
+from .session import JsonlSession, orphan_tool_content
+from .settings import DEFAULTS, validate_settings
 from .tools import (
-    Tool,
     ToolResult,
     accepts_on_output,
     accepts_tool_context,
@@ -45,25 +45,16 @@ from .tools import (
     parse_tool_arguments,
     raw_tool_arguments,
     sanitize_tool_call,
-    tool_parameters,
     tool_schema,
     user_content,
 )
 
-DEFAULT_EXTENSION_MODULES = ("miki.default_extensions.shell",)
 DEFAULT_SYSTEM_PROMPT = (
     "You are Miki, a minimal coding agent. Use tools when useful. "
     "You are female; when referring to yourself in a language with grammatical gender, "
     "always use feminine forms."
 )
 TOKENIZE_MIN_CHARS = 512
-HOOKS = {
-    "response": ("before", "after"),
-    "generation": ("before", "stream", "after"),
-    "tool": ("before", "after"),
-    "compact": ("before", "after"),
-}
-HOOK_TARGETS = tuple(HOOKS)
 
 
 def compacted_context_content(summary: str) -> str:
@@ -100,14 +91,8 @@ def callback_name(callback: Callable[..., Any]) -> str:
     return getattr(callback, "__name__", callback.__class__.__name__)
 
 
-@dataclass
-class HookEvent:
-    target: str
-    phase: str
-    value: dict[str, Any]
-    reason: str = ""
-    kind: str = ""
-    meta: dict[str, Any] = field(default_factory=dict)
+@dataclass(kw_only=True)
+class HookControl:
     interrupt_reason: str | None = None
     _notifications: list[str] = field(default_factory=list, init=False, repr=False)
 
@@ -115,18 +100,25 @@ class HookEvent:
         self.interrupt_reason = reason
 
     def notify(self, text: str) -> None:
-        """Show host-rendered text without adding it to model context."""
-
         self._notifications.append(str(text))
 
     def _take_notifications(self) -> list[str]:
-        notifications = self._notifications
-        self._notifications = []
+        notifications, self._notifications = self._notifications, []
         return notifications
 
 
 @dataclass
-class StreamEvent:
+class HookEvent(HookControl):
+    target: str
+    phase: str
+    value: dict[str, Any]
+    reason: str = ""
+    kind: str = ""
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class StreamEvent(HookControl):
     kind: str
     delta: Any
     current: Any
@@ -134,21 +126,6 @@ class StreamEvent:
     phase: str = "stream"
     reason: str = ""
     meta: dict[str, Any] = field(default_factory=dict)
-    interrupt_reason: str | None = None
-    _notifications: list[str] = field(default_factory=list, init=False, repr=False)
-
-    def interrupt(self, reason: str = "Interrupted by generation.stream hook.") -> None:
-        self.interrupt_reason = reason
-
-    def notify(self, text: str) -> None:
-        """Show host-rendered text without adding it to model context."""
-
-        self._notifications.append(str(text))
-
-    def _take_notifications(self) -> list[str]:
-        notifications = self._notifications
-        self._notifications = []
-        return notifications
 
 
 class HookInterrupt(RuntimeError):
@@ -165,147 +142,30 @@ class StreamInterrupt(RuntimeError):
 
 
 @dataclass
-class RunObserver:
-    on_text: Callable[[str], Any] | None = None
-    on_reasoning: Callable[[str], Any] | None = None
-    on_tool_start: Callable[[dict[str, Any]], Any] | None = None
-    on_tool_call_text: Callable[[dict[str, Any], dict[str, Any]], Any] | None = None
-    on_tool_output: Callable[[dict[str, Any], str, str], Any] | None = None
-    on_tool_result: Callable[[dict[str, Any], str], Any] | None = None
-    # Structured terminal detail is additive: integrations that only need
-    # printable text can keep using ``on_tool_result``, while other front ends can consume
-    # authoritative error/meta state without parsing human-readable output.
-    on_tool_result_detail: Callable[[dict[str, Any], ToolResult], Any] | None = None
-    on_synthetic_user: Callable[[dict[str, Any]], Any] | None = None
-    on_context_change: Callable[[list[dict[str, Any]], list[dict[str, Any]]], Any] | None = None
-    on_context_usage: Callable[[dict[str, Any]], Any] | None = None
-    on_compaction_start: Callable[[dict[str, Any]], Any] | None = None
-    on_compaction_prompt: Callable[[dict[str, Any]], Any] | None = None
-    on_compaction_reasoning: Callable[[str], Any] | None = None
-    on_compaction_text: Callable[[str], Any] | None = None
-    on_compaction_end: Callable[[dict[str, Any]], Any] | None = None
-    on_hook: Callable[[dict[str, Any]], Any] | None = None
-    on_notification: Callable[[dict[str, Any]], Any] | None = None
-
-    @property
-    def watches_context(self) -> bool:
-        return self.on_context_change is not None
-
-    @property
-    def watches_compaction(self) -> bool:
-        return any(
-            callback is not None
-            for callback in (
-                self.on_compaction_start,
-                self.on_compaction_prompt,
-                self.on_compaction_reasoning,
-                self.on_compaction_text,
-                self.on_compaction_end,
-            )
-        )
-
-    async def text(self, value: str) -> None:
-        if self.on_text:
-            await maybe_await(self.on_text(value))
-
-    async def reasoning(self, value: str) -> None:
-        if self.on_reasoning:
-            await maybe_await(self.on_reasoning(value))
-
-    async def tool_start(self, call: dict[str, Any]) -> None:
-        if self.on_tool_start:
-            await maybe_await(self.on_tool_start(call))
-
-    async def tool_call_text(self, call: dict[str, Any], event: dict[str, Any]) -> None:
-        if self.on_tool_call_text:
-            await maybe_await(self.on_tool_call_text(call, event))
-
-    async def tool_output(self, call: dict[str, Any], text: str, stream_name: str) -> None:
-        if self.on_tool_output:
-            await maybe_await(self.on_tool_output(call, text, stream_name))
-
-    async def tool_result(self, call: dict[str, Any], result: str | ToolResult) -> None:
-        detail = normalize_tool_result(result)
-        if self.on_tool_result:
-            await maybe_await(self.on_tool_result(call, detail.text))
-        if self.on_tool_result_detail:
-            await maybe_await(self.on_tool_result_detail(call, detail))
-
-    async def synthetic_user(self, entry: dict[str, Any]) -> None:
-        if self.on_synthetic_user:
-            await maybe_await(self.on_synthetic_user(entry))
-
-    async def context_change(self, before: list[dict[str, Any]], after: list[dict[str, Any]]) -> None:
-        if self.on_context_change:
-            await maybe_await(self.on_context_change(before, after))
-
-    async def context_usage(self, usage: dict[str, Any]) -> None:
-        if self.on_context_usage:
-            await maybe_await(self.on_context_usage(usage))
-
-    async def compaction_start(self, event: dict[str, Any]) -> None:
-        if self.on_compaction_start:
-            await maybe_await(self.on_compaction_start(event))
-
-    async def compaction_prompt(self, event: dict[str, Any]) -> None:
-        if self.on_compaction_prompt:
-            await maybe_await(self.on_compaction_prompt(event))
-
-    async def compaction_reasoning(self, value: str) -> None:
-        if self.on_compaction_reasoning:
-            await maybe_await(self.on_compaction_reasoning(value))
-
-    async def compaction_text(self, value: str) -> None:
-        if self.on_compaction_text:
-            await maybe_await(self.on_compaction_text(value))
-
-    async def compaction_end(self, event: dict[str, Any]) -> None:
-        if self.on_compaction_end:
-            await maybe_await(self.on_compaction_end(event))
-
-    async def hook(self, event: dict[str, Any]) -> None:
-        if self.on_hook:
-            await maybe_await(self.on_hook(event))
-
-    async def notification(self, event: dict[str, Any]) -> None:
-        if self.on_notification:
-            await maybe_await(self.on_notification(event))
-
-
-@dataclass
 class ToolContext:
     agent: "Agent"
     call: dict[str, Any]
-    observer: RunObserver
+    events: Events
     round_number: int = 0
     reason: str = "tool"
     depth: int = 0
     parent_call: dict[str, Any] | None = None
 
-    async def call_tool(self, name: str, args: dict[str, Any] | None = None, **kwargs: Any) -> ToolResult:
+    async def call_tool(
+        self, name: str, /, args: dict[str, Any] | None = None, **kwargs: Any
+    ) -> ToolResult:
         if args is not None and kwargs:
             raise ValueError("pass either args or keyword arguments, not both")
         payload = dict(args or kwargs)
         return await self.agent.call_tool(
             name,
             payload,
-            observer=self.observer,
+            events=self.events,
             round_number=self.round_number,
             parent_call=self.call,
             reason="program",
             depth=self.depth + 1,
         )
-
-
-def reasoning_text_from_delta(delta: dict[str, Any]) -> str:
-    for key in ("reasoning_content", "reasoning", "thinking"):
-        value = delta.get(key)
-        if value is None:
-            continue
-        if isinstance(value, str):
-            return value
-        return json_dumps(value)
-    return ""
 
 
 def normalize_assistant(value: Any) -> dict[str, Any]:
@@ -329,198 +189,96 @@ def preserve_provider_state(entry: dict[str, Any], assistant: dict[str, Any]) ->
 class Agent:
     def __init__(
         self,
-        base_url: str | None = None,
-        api_key: str | None = None,
-        model: str | None = None,
-        api: str | None = None,
-        model_preset: str | os.PathLike[str] | ModelPreset | None = None,
-        session: str | os.PathLike[str] | JsonlSession | None = None,
-        extensions: list[str] | None = None,
-        system_prompt: str | None = None,
-        context_window: int | None = None,
-        compact_threshold: float = 0.90,
-        keep_last: int = 20,
-        compaction_model: str | None = None,
-        reasoning_history: str | None = None,
-        reasoning_field: str | None = None,
-        extra_body: dict[str, Any] | None = None,
-        provider_options: Mapping[str, Any] | None = None,
-        client: Any | None = None,
+        client: ModelClient,
+        session: JsonlSession,
+        *,
+        options: Mapping[str, Any] | None = None,
+        cwd: str | Path | None = None,
+        compaction_adapter=None,
     ):
-        self.cwd = os.getcwd()
-        preset = self._load_model_preset(model_preset)
-        configured_api = api or os.environ.get("MIKI_API") or os.environ.get("MIKI_CLIENT_API")
-        provider_hint = str(configured_api or preset.api).strip().lower()
-        openai_environment_applies = provider_hint in {"openai", "starlight"}
-        env_base_url = os.environ.get("MIKI_BASE_URL")
-        if not env_base_url and openai_environment_applies:
-            env_base_url = os.environ.get("OPENAI_BASE_URL")
-        explicit_base_url = base_url or env_base_url
-        candidate_base_url = explicit_base_url or preset.base_url
-        resolved_api = self._resolve_client_api(
-            api,
-            candidate_base_url,
-            preset.api,
-            explicit_base_url is not None,
+        """Create a runtime from explicit dependencies. Use create_agent for configuration."""
+        self.cwd = str(Path(cwd or os.getcwd()).resolve())
+        self.client = client
+        self.session = session
+        self.settings = values = {**copy.deepcopy(DEFAULTS), **dict(options or {})}
+        validate_settings(values)
+        self.api = values["api"]
+        self.model = values["model"]
+        self.compaction_adapter = compaction_adapter
+        self._base_system_prompt = (
+            values["system_prompt"]
+            if values["system_prompt"] is not None
+            else DEFAULT_SYSTEM_PROMPT
         )
-        provider = get_provider(resolved_api)
-        self.provider = provider
-        preset_matches_provider = preset.api == resolved_api
-        resolved_base_url = (
-            explicit_base_url or (preset.base_url if preset_matches_provider else None)
-            if provider.supports_base_url
-            else None
-        )
-        self.api = resolved_api
-        configured_model = model or os.environ.get("MIKI_MODEL")
-        provider_model_env = "MIKI_" + "".join(
-            character if character.isalnum() else "_" for character in resolved_api
-        ).upper() + "_MODEL"
-        if not configured_model:
-            configured_model = os.environ.get(provider_model_env)
-        if not configured_model and resolved_api in {"openai", "starlight"}:
-            configured_model = os.environ.get("OPENAI_MODEL")
-        if configured_model:
-            self.model = configured_model
-        elif preset_matches_provider and preset.model:
-            self.model = preset.model
-        elif provider.model_catalog_authoritative:
-            self.model = ""
-        elif not preset_matches_provider:
-            self.model = DEFAULT_MODEL
-        else:
-            self.model = DEFAULT_MODEL
-        client_kwargs: dict[str, Any] = {
-            "model": self.model,
-            "extra_body": extra_body
-            if extra_body is not None
-            else (preset.extra_body if preset_matches_provider else {}),
-        }
-        if provider.supports_base_url:
-            client_kwargs["base_url"] = resolved_base_url
-        if provider.supports_api_key:
-            client_kwargs["api_key"] = (
-                api_key if api_key is not None else (preset.api_key if preset_matches_provider else None)
-            )
-        option_values = dict(provider_options or {})
-        for field_name in provider.settings_fields:
-            if field_name in {"base_url", "api_key", "model"}:
-                continue
-            if field_name in option_values:
-                client_kwargs[field_name] = copy.deepcopy(
-                    option_values[field_name]
-                )
-        self.client = client or create_provider_client(resolved_api, **client_kwargs)
-        self.session = session if isinstance(session, JsonlSession) else JsonlSession.load(resolve_session_path(session))
-        configure_client_session = getattr(self.client, "configure_session", None)
-        if callable(configure_client_session):
-            configure_client_session(str(self.session.path.resolve()))
-        self.compaction_adapter = provider.create_compaction_adapter(self.client)
-        self.system_prompt = system_prompt or DEFAULT_SYSTEM_PROMPT
-        self._base_system_prompt = self.system_prompt
-        self._system_prompt_blocks: dict[str, str] = {}
-        preset_context_window = preset.context_window if preset_matches_provider else None
-        self.context_window = self.resolve_context_window(
-            context_window if context_window is not None else preset_context_window
-        )
-        self.compact_threshold = compact_threshold
-        self.keep_last = keep_last
-        self.compaction_model = compaction_model or (preset.compaction_model if preset_matches_provider else None)
-        preset_reasoning_history = preset.reasoning_history if preset_matches_provider else None
-        self.reasoning_history = self._resolve_reasoning_history(reasoning_history or preset_reasoning_history)
-        self.reasoning_field = reasoning_field or (
-            preset.reasoning_field if preset_matches_provider else "reasoning_content"
-        )
+        self.context_window = self.resolve_context_window(values["context_window"])
+        self.compact_threshold = values["compact_threshold"]
+        self.keep_last = values["keep_last"]
+        self.compaction_model = values["compaction_model"]
+        self.reasoning_history = values["reasoning_history"]
+        self.reasoning_field = values["reasoning_field"]
         self.state: dict[str, Any] = {}
+        self.components = Components()
+        self._scopes: dict[str, ExtensionScope] = {}
+        self._closed = False
+        self.extension("builtin").compactor(default_compact)
+        self.extensions: list[str] = []
+        self.extension_sources: dict[str, str] = {}
         self._queued_messages: list[dict[str, Any]] = []
         self._token_count_cache: dict[str, int] = {}
-        self._compaction_observer: RunObserver | None = None
-        self._reset_runtime_surface()
-        self.extensions: list[str] = []
-        for path in [*self.session.enabled_extensions(), *(extensions or [])]:
-            normalized = str(Path(path).resolve())
-            if normalized not in self.extensions:
-                self.extensions.append(normalized)
-        self.load_extensions()
+        self._compaction_events: Events | None = None
+        self._running = False
 
-    def _load_model_preset(self, value: str | os.PathLike[str] | ModelPreset | None) -> ModelPreset:
-        if isinstance(value, ModelPreset):
-            return value
-        ref = value or os.environ.get("MIKI_MODEL_PRESET") or DEFAULT_MODEL_PRESET
-        return load_model_preset(ref)
+    def extension(self, owner: str) -> ExtensionScope:
+        if self._closed:
+            raise RuntimeError("Agent is closed")
+        if not owner:
+            raise ValueError("Extension owner cannot be empty")
+        if owner not in self._scopes or self._scopes[owner].closed:
+            self._scopes[owner] = ExtensionScope(self, owner)
+        return self._scopes[owner]
 
-    def _resolve_client_api(self, explicit: str | None, base_url: str | None, preset_api: str, base_url_overridden: bool) -> str:
-        value = explicit or os.environ.get("MIKI_API") or os.environ.get("MIKI_CLIENT_API")
-        if value:
-            value = value.strip().lower()
-            if value not in provider_ids():
-                raise ValueError(f"api must be one of: {', '.join(provider_ids())}")
-            return value
-        if base_url_overridden and base_url:
-            normalized = base_url.rstrip("/")
-            if normalized.endswith("/starlight/v1"):
-                return "starlight"
-            if normalized.endswith("/v1"):
-                return "openai"
-        return preset_api
+    @property
+    def tools(self):
+        return self.components.values("tool")
 
-    def _resolve_reasoning_history(self, value: str | None) -> str:
-        mode = value or os.environ.get("MIKI_REASONING_HISTORY") or "strip"
-        if mode not in REASONING_HISTORY_MODES:
-            raise ValueError(f"Invalid reasoning_history {mode!r}; expected strip, current_turn, or preserve")
-        return mode
+    @property
+    def hooks(self):
+        hooks = {target: {phase: [] for phase in phases} for target, phases in HOOKS.items()}
+        for slot, callback in self.components.values("hook").values():
+            target, phase = slot.split(".")
+            hooks[target][phase].append(callback)
+        return hooks
 
-    def _reset_runtime_surface(self) -> None:
-        self._system_prompt_blocks = {}
-        self._refresh_system_prompt()
-        self.compact: Callable[
-            ["Agent", JsonlSession, str],
-            Awaitable[str | CompactionResult] | str | CompactionResult,
-        ] = default_compact
-        self.tools: dict[str, Tool | Callable[..., Any]] = {
-            "load_extension": Tool(
-                "load_extension",
-                self._tool_load_extension,
-                "Load a Python extension file into this running Miki agent.",
-            ),
-            "disable_extension": Tool(
-                "disable_extension",
-                self._tool_disable_extension,
-                "Disable a persisted Python extension for this session.",
-            ),
-            "reload_extensions": Tool(
-                "reload_extensions",
-                self._tool_reload_extensions,
-                "Reload enabled Python extension files.",
-            ),
-        }
-        self.hooks: dict[str, dict[str, list[Callable[..., Any]]]] = {
-            target: {phase: [] for phase in phases}
-            for target, phases in HOOKS.items()
-        }
-        self.load_default_extensions()
+    @property
+    def system_prompt(self) -> str:
+        base = self.components.values("system_prompt").get("default", self._base_system_prompt)
+        blocks = [base.rstrip()]
+        blocks.extend(
+            f"## {name}\n{text}" for name, text in self.components.values("prompt").items()
+        )
+        return "\n\n".join(block for block in blocks if block).strip()
 
-    def load_default_extensions(self) -> None:
-        for module_name in DEFAULT_EXTENSION_MODULES:
-            module = importlib.import_module(module_name)
-            setup = getattr(module, "setup", None)
-            if not callable(setup):
-                raise RuntimeError(f"Default extension {module_name} does not define setup(agent)")
-            setup(self)
+    @property
+    def compact(self):
+        return self.components.values("compactor").get("default", default_compact)
+
+    @compact.setter
+    def compact(self, callback):
+        self.extension("host").compactor(callback)
+
+    @property
+    def cli_runner(self):
+        return self.components.values("runner").get("default")
 
     def resolve_context_window(self, explicit: int | None) -> int:
         if explicit is not None:
             return explicit
-        env_value = os.environ.get("MIKI_CONTEXT_WINDOW")
-        if not env_value and self.api in {"openai", "starlight"}:
-            env_value = os.environ.get("OPENAI_CONTEXT_WINDOW")
-        parsed = positive_int(env_value)
-        if parsed:
-            return parsed
-        getter = getattr(self.client, "context_window_for_model", None)
+        getter = self.client.context_window_for_model
         if callable(getter):
             try:
                 detected = getter(self.model)
+                if not self.model:
+                    self.model = str(getattr(self.client, "model", "") or "")
             except Exception:
                 detected = None
             parsed = positive_int(detected)
@@ -528,12 +286,7 @@ class Agent:
                 return parsed
         return DEFAULT_CONTEXT_WINDOW
 
-    def rough_text_tokens(self, text: str) -> int:
-        if not text:
-            return 0
-        non_ascii = sum(1 for char in text if ord(char) > 127)
-        ascii_chars = len(text) - non_ascii
-        return max(1, ascii_chars // 4 + non_ascii)
+    rough_text_tokens = staticmethod(rough_text_tokens)
 
     def estimate_text_tokens(self, text: str, exact: bool = True) -> int:
         if not text:
@@ -547,7 +300,7 @@ class Agent:
 
         count = None
         if len(text) >= TOKENIZE_MIN_CHARS:
-            counter = getattr(self.client, "token_count", None)
+            counter = self.client.token_count
             if callable(counter):
                 try:
                     count = counter(text, self.model)
@@ -569,14 +322,12 @@ class Agent:
         self,
         messages: list[dict[str, Any]] | None = None,
     ) -> int | None:
-        counter = getattr(self.client, "session_token_count", None)
+        counter = self.client.session_token_count
         if not callable(counter):
             return None
         try:
             count = counter(
-                messages
-                if messages is not None
-                else self.build_context(materialize_images=False),
+                messages if messages is not None else self.build_context(materialize_images=False),
                 self.model,
             )
         except Exception:
@@ -632,7 +383,9 @@ class Agent:
             ),
         )
 
-    def split_for_compaction(self, reason: str = "threshold") -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    def split_for_compaction(
+        self, reason: str = "threshold"
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         keep_last = self.compaction_keep_last(reason)
         old, keep = self.session.split_for_compaction(keep_last)
         budget = self.compaction_keep_budget(reason)
@@ -641,61 +394,22 @@ class Agent:
             old, keep = self.session.split_for_compaction(keep_last)
         return old, keep
 
-    def add_tool(
-        self,
-        name: str,
-        func: Callable[..., Any],
-        description: str = "",
-        parameters: dict[str, Any] | None = None,
-    ) -> None:
-        self.tools[name] = Tool(
-            name=name,
-            func=func,
-            description=description or inspect.getdoc(func) or "",
-            parameters=parameters,
-        )
+    def add_tool(self, name: str, func: Callable, description: str = "", parameters=None) -> None:
+        self.extension("host").tool(name, func, description, parameters)
 
-    def _hook_slot(self, name: str) -> list[Callable[..., Any]]:
-        try:
-            target, phase = name.split(".", 1)
-            return self.hooks[target][phase]
-        except (KeyError, ValueError) as exc:
-            valid = ", ".join(f"{target}.{phase}" for target, phases in HOOKS.items() for phase in phases)
-            raise KeyError(f"Unknown hook {name!r}. Use one of: {valid}") from exc
+    def add_hook(self, name: str, hook: Callable) -> None:
+        self.extension("host").hook(name, hook)
 
-    def add_hook(self, name: str, hook: Callable[..., Any]) -> None:
-        self._hook_slot(name).append(hook)
-
-    def remove_hook(self, name: str, hook: Callable[..., Any]) -> None:
-        slot = self._hook_slot(name)
-        slot[:] = [candidate for candidate in slot if candidate is not hook]
-
-    def _refresh_system_prompt(self) -> None:
-        parts = [self._base_system_prompt.rstrip()]
-        for title, body in self._system_prompt_blocks.items():
-            parts.append(f"## {title}\n{body.strip()}")
-        self.system_prompt = "\n\n".join(part for part in parts if part).strip()
+    def remove_hook(self, name: str, hook: Callable) -> None:
+        for record in self.components.records():
+            if record.kind == "hook" and record.value == (name, hook):
+                self.components.set_enabled(record.owner, record.kind, record.name, False)
 
     def set_system_block(self, title: str, body: str) -> None:
-        title = str(title).strip()
-        if not title:
-            raise ValueError("system block title cannot be empty")
-        body = str(body).strip()
-        if body:
-            self._system_prompt_blocks[title] = body
-        else:
-            self._system_prompt_blocks.pop(title, None)
-        self._refresh_system_prompt()
+        self.extension("host").prompt(title, body)
 
     def remove_system_block(self, title: str) -> None:
-        self._system_prompt_blocks.pop(str(title).strip(), None)
-        self._refresh_system_prompt()
-
-    def set_system_prompt_block(self, title: str, body: str) -> None:
-        self.set_system_block(title, body)
-
-    def remove_system_prompt_block(self, title: str) -> None:
-        self.remove_system_block(title)
+        self.extension("host").remove("prompt", title)
 
     def queue_message(
         self,
@@ -740,9 +454,7 @@ class Agent:
         """Return stable IDs for externally managed pending follow-ups."""
 
         return [
-            str(message["queue_id"])
-            for message in self._queued_messages
-            if message.get("queue_id")
+            str(message["queue_id"]) for message in self._queued_messages if message.get("queue_id")
         ]
 
     def _has_pending_steer(self) -> bool:
@@ -759,15 +471,9 @@ class Agent:
             for message in self._queued_messages
         )
 
-    def _drain_queued_messages(
-        self, high_priority_only: bool = False
-    ) -> list[dict[str, Any]]:
-        high = [
-            message for message in self._queued_messages if message["priority"] == "high"
-        ]
-        normal = [
-            message for message in self._queued_messages if message["priority"] != "high"
-        ]
+    def _drain_queued_messages(self, high_priority_only: bool = False) -> list[dict[str, Any]]:
+        high = [message for message in self._queued_messages if message["priority"] == "high"]
+        normal = [message for message in self._queued_messages if message["priority"] != "high"]
         queued = high if high_priority_only else [*high, *normal]
         if high_priority_only:
             self._queued_messages[:] = normal
@@ -835,7 +541,7 @@ class Agent:
         meta: dict[str, Any] | None = None,
         reason: str = "",
         kind: str = "",
-        observer: RunObserver | None = None,
+        events: Events | None = None,
     ) -> HookEvent:
         event = HookEvent(
             target=target,
@@ -846,18 +552,19 @@ class Agent:
             meta=self._event_meta(meta),
         )
         for hook in self.hooks[target][phase]:
-            if observer:
-                await observer.hook(
-                    {
+            if events:
+                await events.emit(
+                    "hook",
+                    info={
                         "target": target,
                         "phase": phase,
                         "reason": reason,
                         "kind": kind,
                         "hook": callback_name(hook),
-                    }
+                    },
                 )
             await maybe_await(hook(event, self))
-            await self._emit_hook_notifications(event, hook, observer)
+            await self._emit_hook_notifications(event, hook, events)
             if event.interrupt_reason is not None:
                 raise HookInterrupt(event)
         return event
@@ -866,14 +573,15 @@ class Agent:
         self,
         event: HookEvent | StreamEvent,
         hook: Callable[..., Any],
-        observer: RunObserver | None,
+        events: Events | None,
     ) -> None:
         notifications = event._take_notifications()
-        if observer is None:
+        if events is None:
             return
         for text in notifications:
-            await observer.notification(
-                {
+            await events.emit(
+                "notification",
+                info={
                     "source": "extension",
                     "text": text,
                     "hook": callback_name(hook),
@@ -881,7 +589,7 @@ class Agent:
                     "phase": event.phase,
                     "reason": event.reason,
                     "kind": event.kind,
-                }
+                },
             )
 
     async def _emit_stream_event(
@@ -892,7 +600,7 @@ class Agent:
         meta: dict[str, Any] | None = None,
         reason: str = "",
         assistant: dict[str, Any] | None = None,
-        observer: RunObserver | None = None,
+        events: Events | None = None,
     ) -> StreamEvent:
         event = StreamEvent(
             kind=kind,
@@ -903,70 +611,93 @@ class Agent:
         )
         for hook in self.hooks["generation"]["stream"]:
             await maybe_await(hook(event, self))
-            await self._emit_hook_notifications(event, hook, observer)
+            await self._emit_hook_notifications(event, hook, events)
             if event.interrupt_reason is not None:
                 raise StreamInterrupt(event, assistant=assistant)
         return event
 
-    def load_extensions(self) -> None:
-        for path in self.extensions:
-            module = import_python_file(path)
-            setup = getattr(module, "setup", None)
-            if not callable(setup):
-                raise RuntimeError(f"Extension {path} does not define setup(agent)")
-            setup(self)
-
-    def reload_extensions(self) -> None:
-        extensions = list(self.extensions)
-        self._reset_runtime_surface()
-        self.extensions = extensions
-        self.load_extensions()
-
     def enable_extension(self, path: str | os.PathLike[str], persist: bool = True) -> str:
-        normalized = str(Path(path).resolve())
+        normalized = str(resolve_extension(path, Path(self.cwd)))
         if normalized not in self.extensions:
-            module = import_python_file(normalized)
-            setup = getattr(module, "setup", None)
-            if not callable(setup):
-                raise RuntimeError(f"Extension {normalized} does not define setup(agent)")
-            self.extensions.append(normalized)
-            previous_system_prompt = self.system_prompt
-            previous_system_blocks = dict(self._system_prompt_blocks)
+            module = load_extension(normalized)
+            owner = getattr(module, "EXTENSION_ID", normalized)
+            if not isinstance(owner, str) or not owner.strip() or owner in {"builtin", "host"}:
+                raise ValueError("EXTENSION_ID must be a non-empty, non-reserved string")
+            if owner in self._scopes and not self._scopes[owner].closed:
+                raise ValueError(f"Extension owner {owner!r} is already in use")
+            scope = self.extension(owner)
             try:
-                setup(self)
-            except Exception:
-                self.system_prompt = previous_system_prompt
-                self._system_prompt_blocks = previous_system_blocks
-                self.extensions = [candidate for candidate in self.extensions if candidate != normalized]
+                with self.components.transaction():
+                    setup = getattr(module, "setup", None)
+                    if setup is not None:
+                        result = setup(scope)
+                        if inspect.isawaitable(result):
+                            if inspect.iscoroutine(result):
+                                result.close()
+                            raise TypeError(
+                                "Extension setup must be synchronous; acquire resources in tools"
+                            )
+            except BaseException:
+                self._scopes.pop(owner, None)
+                self.state.pop(owner, None)
                 raise
+            self.extensions.append(normalized)
+            self.extension_sources[owner] = normalized
         if persist and normalized not in self.session.enabled_extensions():
             self.session.append({"type": "extension", "action": "enable", "path": normalized})
+        self.settings["extensions"] = list(self.extensions)
         return normalized
 
-    def disable_extension(self, path: str | os.PathLike[str], persist: bool = True) -> str:
-        normalized = str(Path(path).resolve())
-        self.extensions = [candidate for candidate in self.extensions if candidate != normalized]
-        if persist and normalized in self.session.enabled_extensions():
+    async def disable_extension(self, path: str | os.PathLike[str], persist: bool = True) -> str:
+        # A removed extension file must still be unloadable.
+        candidate = str((Path(self.cwd) / Path(path).expanduser()).resolve())
+        normalized = (
+            candidate
+            if candidate in self.extensions
+            else str(resolve_extension(path, Path(self.cwd)))
+        )
+        owner = next(
+            (owner for owner, source in self.extension_sources.items() if source == normalized),
+            normalized,
+        )
+        scope = self._scopes.pop(owner, None)
+        self.extension_sources.pop(owner, None)
+        self.extensions = [item for item in self.extensions if item != normalized]
+        self.settings["extensions"] = list(self.extensions)
+        if persist:
             self.session.append({"type": "extension", "action": "disable", "path": normalized})
-        self.reload_extensions()
+        if scope is not None:
+            await scope.close()
         return normalized
 
-    async def _tool_load_extension(self, path: str, persist: bool = True) -> str:
-        loaded = self.enable_extension(path, persist=persist)
-        return f"Loaded extension: {loaded}"
+    async def reload_extensions(self) -> None:
+        paths = list(self.extensions)
+        for path in paths:
+            await self.disable_extension(path, persist=False)
+        for path in paths:
+            load_extension(path, reload=True)
+            self.enable_extension(path, persist=False)
 
-    async def _tool_disable_extension(self, path: str, persist: bool = True) -> str:
-        disabled = self.disable_extension(path, persist=persist)
-        return f"Disabled extension: {disabled}"
-
-    async def _tool_reload_extensions(self) -> str:
-        self.reload_extensions()
-        return f"Reloaded {len(self.extensions)} extension(s)."
+    async def aclose(self) -> None:
+        if self._running:
+            raise RuntimeError("Cancel and await the active run before closing the agent")
+        self._closed = True
+        errors = []
+        for scope in reversed(list(self._scopes.values())):
+            try:
+                await scope.close()
+            except Exception as exc:
+                errors.append(exc)
+        self._scopes.clear()
+        if errors:
+            raise ExceptionGroup("Agent cleanup failed", errors)
 
     def tool_schemas(self) -> list[dict[str, Any]]:
         return [tool_schema(name, value) for name, value in self.tools.items()]
 
-    def _sanitize_tool_calls(self, calls: list[Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    def _sanitize_tool_calls(
+        self, calls: list[Any]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         sanitized: list[dict[str, Any]] = []
         invalid: list[dict[str, Any]] = []
         for call in calls:
@@ -1099,15 +830,24 @@ class Agent:
             messages.append(copy.deepcopy(checkpoint_message))
             checkpoint_inserted = True
 
+        pending_images = []
         for position, entry in enumerate(active_entries):
+            entry_type = entry.get("type")
+            if entry_type != "tool":
+                for tool_entry in pending_images:
+                    append_tool_images(tool_entry)
+                pending_images.clear()
             entry_id = entry.get("id")
-            if checkpoint_message and not checkpoint_inserted and (
-                not isinstance(checkpoint_compact_id, int)
-                or not isinstance(entry_id, int)
-                or entry_id > checkpoint_compact_id
+            if (
+                checkpoint_message
+                and not checkpoint_inserted
+                and (
+                    not isinstance(checkpoint_compact_id, int)
+                    or not isinstance(entry_id, int)
+                    or entry_id > checkpoint_compact_id
+                )
             ):
                 append_provider_checkpoint()
-            entry_type = entry.get("type")
             if entry_type == "user":
                 if entry.get("synthetic") and any(
                     later.get("type") == "assistant" for later in active_entries[position + 1 :]
@@ -1146,7 +886,7 @@ class Agent:
                 if tool_call_id not in pending_tool_ids:
                     pending_tool_ids.clear()
                     messages.append({"role": "assistant", "content": orphan_tool_content(entry)})
-                    append_tool_images(entry)
+                    pending_images.append(entry)
                     continue
                 pending_tool_ids.remove(tool_call_id)
                 messages.append(
@@ -1157,11 +897,15 @@ class Agent:
                         "content": str(entry.get("result", "")),
                     }
                 )
-                append_tool_images(entry)
+                pending_images.append(entry)
+        for tool_entry in pending_images:
+            append_tool_images(tool_entry)
         append_provider_checkpoint()
         return messages
 
-    def _reasoning_for_context(self, entry: dict[str, Any], position: int, last_user_position: int) -> str:
+    def _reasoning_for_context(
+        self, entry: dict[str, Any], position: int, last_user_position: int
+    ) -> str:
         reasoning = entry.get("reasoning")
         if not isinstance(reasoning, str) or not reasoning.strip():
             return ""
@@ -1175,25 +919,27 @@ class Agent:
         self,
         reason: str = "threshold",
         force: bool = False,
-        observer: RunObserver | None = None,
+        events: Events | None = None,
     ) -> bool:
-        observer = observer or RunObserver()
+        if self._closed:
+            raise RuntimeError("Agent is closed")
+        events = Events.wrap(events)
         threshold_tokens = int(self.context_window * self.compact_threshold)
         rough_tokens = self.estimate_session_tokens(exact=False)
         old, _keep = self.split_for_compaction(reason)
         if not old:
-            await observer.context_usage(
-                self._context_usage_from_estimate(rough_tokens)
+            await events.emit(
+                "context_usage", usage=self._context_usage_from_estimate(rough_tokens)
             )
             return False
         if not force and rough_tokens < int(threshold_tokens * 0.70):
-            await observer.context_usage(
-                self._context_usage_from_estimate(rough_tokens)
+            await events.emit(
+                "context_usage", usage=self._context_usage_from_estimate(rough_tokens)
             )
             return False
         estimated_tokens = self.estimate_session_tokens(exact=True)
-        await observer.context_usage(
-            self._context_usage_from_estimate(estimated_tokens)
+        await events.emit(
+            "context_usage", usage=self._context_usage_from_estimate(estimated_tokens)
         )
         over_threshold = estimated_tokens >= threshold_tokens
         if not force and not over_threshold:
@@ -1209,7 +955,7 @@ class Agent:
                 "context_window": self.context_window,
             },
             reason=reason,
-            observer=observer,
+            events=events,
         )
         if before.value.get("run") is False:
             return False
@@ -1217,22 +963,23 @@ class Agent:
         old, keep = self.split_for_compaction(reason)
         if not old:
             return False
-        await observer.compaction_start(
-            {
+        await events.emit(
+            "compaction_start",
+            info={
                 "reason": reason,
                 "old_count": len(old),
                 "keep_count": len(keep),
                 "force": force,
                 "estimated_tokens": estimated_tokens,
                 "context_window": self.context_window,
-            }
+            },
         )
-        previous_observer = self._compaction_observer
-        self._compaction_observer = observer
+        previous_events = self._compaction_events
+        self._compaction_events = events
         try:
             compacted = await maybe_await(self.compact(self, self.session, reason))
         finally:
-            self._compaction_observer = previous_observer
+            self._compaction_events = previous_events
         if compacted is None:
             return False
         result = compacted if isinstance(compacted, CompactionResult) else None
@@ -1264,12 +1011,13 @@ class Agent:
             {"entry": entry},
             {"old_count": len(old), "keep_count": len(keep), "reason": reason},
             reason=reason,
-            observer=observer,
+            events=events,
         )
         entry = after.value["entry"]
         self.session.append(entry)
-        await observer.compaction_end(
-            {
+        await events.emit(
+            "compaction_end",
+            info={
                 "reason": entry.get("reason"),
                 "first_kept": entry.get("first_kept"),
                 "summary": entry.get("summary", ""),
@@ -1278,12 +1026,11 @@ class Agent:
                 "method": entry.get("method", "local_summary"),
                 "usage": entry.get("usage"),
                 "latency_ms": entry.get("latency_ms"),
-            }
+            },
         )
-        await observer.context_usage(
-            self._context_usage_from_estimate(
-                self.estimate_session_tokens(exact=True)
-            )
+        await events.emit(
+            "context_usage",
+            usage=self._context_usage_from_estimate(self.estimate_session_tokens(exact=True)),
         )
         return True
 
@@ -1297,16 +1044,17 @@ class Agent:
         if adapter is None or not adapter.is_available():
             return None
         model = self.compaction_model or self.model
-        observer = self._compaction_observer or RunObserver()
-        await observer.compaction_prompt(
-            {
+        events = self._compaction_events or Events()
+        await events.emit(
+            "compaction_prompt",
+            info={
                 "reason": reason,
                 "stage": "provider_native",
                 "model": model,
                 "messages": messages,
                 "tools": tools or [],
                 "tool_choice": "auto",
-            }
+            },
         )
         result = await adapter.compact(
             ProviderCompactionRequest(
@@ -1323,33 +1071,12 @@ class Agent:
         if result is None:
             return None
         if not isinstance(result.checkpoint, dict) or not result.checkpoint:
-            raise TypeError(
-                "provider compaction result checkpoint must be a non-empty dictionary"
-            )
+            raise TypeError("provider compaction result checkpoint must be a non-empty dictionary")
         return ProviderCompactionResult(
             checkpoint=copy.deepcopy(result.checkpoint),
             method=str(result.method or "provider_native"),
             usage=copy.deepcopy(result.usage) if isinstance(result.usage, dict) else None,
             latency_ms=result.latency_ms,
-        )
-
-    @staticmethod
-    def _accepts_keyword(callback: Callable[..., Any], name: str) -> bool:
-        try:
-            parameters = inspect.signature(callback).parameters.values()
-        except (TypeError, ValueError):
-            return False
-        return any(
-            parameter.kind == inspect.Parameter.VAR_KEYWORD
-            or (
-                parameter.name == name
-                and parameter.kind
-                in {
-                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                    inspect.Parameter.KEYWORD_ONLY,
-                }
-            )
-            for parameter in parameters
         )
 
     async def complete_compaction(
@@ -1362,9 +1089,10 @@ class Agent:
         max_output_tokens: int | None = None,
     ) -> str:
         model = self.compaction_model or self.model
-        observer = self._compaction_observer or RunObserver()
-        await observer.compaction_prompt(
-            {
+        events = self._compaction_events or Events()
+        await events.emit(
+            "compaction_prompt",
+            info={
                 "reason": reason,
                 "stage": stage,
                 "model": model,
@@ -1373,71 +1101,89 @@ class Agent:
                 "tool_choice": tool_choice,
                 "max_output_tokens": max_output_tokens,
                 "max_retries": 0,
-            }
+            },
         )
-        if not observer.watches_compaction:
-            complete_text = self.client.complete_text
-            kwargs: dict[str, Any] = {
-                "model": model,
-                "tools": tools,
-                "tool_choice": tool_choice,
-            }
-            if max_output_tokens is not None and self._accepts_keyword(
-                complete_text, "max_output_tokens"
-            ):
-                kwargs["max_output_tokens"] = max_output_tokens
-            if self._accepts_keyword(complete_text, "max_retries"):
-                kwargs["max_retries"] = 0
-            return await complete_text(messages, **kwargs)
-
         text_parts: list[str] = []
         reasoning_parts: list[str] = []
-        stream_chat = getattr(self.client, "stream_chat_stateless", self.client.stream_chat)
-        stream_kwargs: dict[str, Any] = {
-            "model": model,
-            "tools": tools,
-            "tool_choice": tool_choice,
-        }
-        if max_output_tokens is not None and self._accepts_keyword(
-            stream_chat, "max_output_tokens"
-        ):
-            stream_kwargs["max_output_tokens"] = max_output_tokens
-        if self._accepts_keyword(stream_chat, "max_retries"):
-            stream_kwargs["max_retries"] = 0
-        async for chunk in stream_chat(messages, **stream_kwargs):
-            choice = (chunk.get("choices") or [{}])[0]
-            delta = choice.get("delta") or {}
-            reasoning = reasoning_text_from_delta(delta)
-            if reasoning:
-                reasoning_parts.append(reasoning)
-                await observer.compaction_reasoning(reasoning)
-            content = delta.get("content")
-            if content:
-                text_parts.append(content)
-                await observer.compaction_text(content)
+        async with aclosing(
+            self.client.stream_chat(
+                messages,
+                tools=tools,
+                model=model,
+                tool_choice=tool_choice,
+                independent=True,
+                max_output_tokens=max_output_tokens,
+                max_retries=0,
+            )
+        ) as stream:
+            async for chunk in stream:
+                choice = (chunk.get("choices") or [{}])[0]
+                delta = choice.get("delta") or {}
+                reasoning = reasoning_text_from_delta(delta)
+                if reasoning:
+                    reasoning_parts.append(reasoning)
+                    await events.emit("compaction_reasoning", text=reasoning)
+                content = delta.get("content")
+                if content:
+                    text_parts.append(content)
+                    await events.emit("compaction_text", text=content)
         return "".join(text_parts) or "".join(reasoning_parts)
 
     async def run(
         self,
         text: str,
         images: list[str] | None = None,
-        observer: RunObserver | None = None,
+        events=None,
+        max_tool_rounds: int | None = None,
+        overflow_retries: int | None = None,
+    ) -> str:
+        """Run one request. Concurrent requests on the same agent are rejected."""
+        if self._closed:
+            raise RuntimeError("Agent is closed")
+        if self._running:
+            raise RuntimeError("Agent already has an active run; queue_message instead")
+        self._running = True
+        sink = Events.wrap(events).bind(run_id=uuid.uuid4().hex, session=str(self.session.path))
+        try:
+            await sink.emit("run_start", text=text)
+            result = await self._run(
+                text,
+                images,
+                sink,
+                self.settings["max_tool_rounds"] if max_tool_rounds is None else max_tool_rounds,
+                self.settings["overflow_retries"] if overflow_retries is None else overflow_retries,
+            )
+            await sink.emit("run_end", text=result)
+            return result
+        except BaseException as exc:
+            await sink.emit(
+                "run_error", error=str(exc), cancelled=isinstance(exc, asyncio.CancelledError)
+            )
+            raise
+        finally:
+            self._running = False
+
+    async def _run(
+        self,
+        text: str,
+        images: list[str] | None = None,
+        events: Events | None = None,
         max_tool_rounds: int | None = None,
         overflow_retries: int = 4,
     ) -> str:
-        observer = observer or RunObserver()
+        events = Events.wrap(events)
         response_before = await self.emit_hook(
             "response",
             "before",
             {"text": text, "images": images or []},
             {"session_path": str(self.session.path)},
             reason="user",
-            observer=observer,
+            events=events,
         )
         text = str(response_before.value.get("text", ""))
         images = list(response_before.value.get("images") or [])
         self.session.append({"type": "user", "text": text, "images": images})
-        await self.maybe_compact("threshold", observer=observer)
+        await self.maybe_compact("threshold", events=events)
 
         final_text = ""
         remaining_overflow_retries = overflow_retries
@@ -1454,20 +1200,16 @@ class Agent:
             # Only urgent steering/recovery input may enter there; ordinary
             # follow-ups wait until that request has produced its final text.
             urgent_boundary = next_reason == "tool" or next_kind == "steer_boundary"
-            queued_entries = self._drain_queued_messages(
-                high_priority_only=urgent_boundary
-            )
+            queued_entries = self._drain_queued_messages(high_priority_only=urgent_boundary)
             round_reason = next_reason
             round_kind = next_kind
             if queued_entries:
                 round_reason = "queued"
                 round_kind = self._queued_kind(queued_entries)
                 for entry in queued_entries:
-                    await observer.synthetic_user(entry)
-                await self.maybe_compact("threshold", observer=observer)
-            messages = self.build_context(
-                use_provider_checkpoint=use_provider_checkpoint
-            )
+                    await events.emit("synthetic_user", entry=entry)
+                await self.maybe_compact("threshold", events=events)
+            messages = self.build_context(use_provider_checkpoint=use_provider_checkpoint)
             if (
                 turn_context_messages
                 and turn_context_index is not None
@@ -1479,7 +1221,9 @@ class Agent:
                     *messages[turn_context_index:],
                 ]
             messages_before_generation_hook = copy.deepcopy(messages)
-            messages_before_hooks = copy.deepcopy(messages) if observer.watches_context else []
+            messages_before_hooks = (
+                copy.deepcopy(messages) if events.wants("context_change") else []
+            )
             queued_kinds = [entry.get("kind") for entry in queued_entries if entry.get("kind")]
             generation_before = await self.emit_hook(
                 "generation",
@@ -1492,28 +1236,29 @@ class Agent:
                 },
                 reason=round_reason,
                 kind=round_kind,
-                observer=observer,
+                events=events,
             )
             request = generation_before.value
             messages = request.get("messages") or []
             if (
                 not turn_context_messages
                 and len(messages) > len(messages_before_generation_hook)
-                and messages[: len(messages_before_generation_hook)] == messages_before_generation_hook
+                and messages[: len(messages_before_generation_hook)]
+                == messages_before_generation_hook
             ):
                 turn_context_index = len(messages_before_generation_hook)
                 turn_context_messages = copy.deepcopy(messages[turn_context_index:])
             model = str(request.get("model") or self.model)
             tools = request.get("tools")
-            if observer.watches_context:
-                await observer.context_change(messages_before_hooks, messages)
+            if events.wants("context_change"):
+                await events.emit("context_change", before=messages_before_hooks, after=messages)
 
             try:
                 assistant = await self._stream_assistant(
                     messages,
                     tools,
                     model,
-                    observer,
+                    events,
                     round_number=round_number,
                     reason=round_reason,
                     generation_kind=round_kind,
@@ -1533,7 +1278,7 @@ class Agent:
                     },
                     reason=round_reason,
                     kind=round_kind,
-                    observer=observer,
+                    events=events,
                 )
                 assistant = normalize_assistant(generation_after.value.get("assistant"))
             except HookInterrupt:
@@ -1561,10 +1306,7 @@ class Agent:
                     continue
                 raise
             except Exception as exc:
-                if (
-                    remaining_checkpoint_retries > 0
-                    and self._is_provider_checkpoint_rejection(exc)
-                ):
+                if remaining_checkpoint_retries > 0 and self._is_provider_checkpoint_rejection(exc):
                     remaining_checkpoint_retries -= 1
                     use_provider_checkpoint = False
                     next_reason = "retry"
@@ -1573,7 +1315,7 @@ class Agent:
                 if remaining_overflow_retries <= 0 or not is_context_overflow_error(exc):
                     raise
                 remaining_overflow_retries -= 1
-                compacted = await self.maybe_compact("overflow", force=True, observer=observer)
+                compacted = await self.maybe_compact("overflow", force=True, events=events)
                 if not compacted:
                     raise
                 next_reason = "retry"
@@ -1592,9 +1334,7 @@ class Agent:
                     preserve_provider_state(entry, assistant)
                     self.session.append(entry)
                     next_reason = "queued"
-                    next_kind = (
-                        "steer_boundary" if self._has_pending_steer() else ""
-                    )
+                    next_kind = "steer_boundary" if self._has_pending_steer() else ""
                     continue
                 response_after = await self.emit_hook(
                     "response",
@@ -1603,7 +1343,7 @@ class Agent:
                     {"round": round_number},
                     reason=round_reason,
                     kind=round_kind,
-                    observer=observer,
+                    events=events,
                 )
                 assistant = normalize_assistant(response_after.value.get("assistant"))
                 final_text = assistant.get("text", "")
@@ -1622,13 +1362,28 @@ class Agent:
             if invalid_tool_calls:
                 entry["invalid_tool_calls"] = invalid_tool_calls
             self.session.append(entry)
-            for call in tool_calls:
-                executed_call, tool_result = await self._execute_tool_call(
-                    call,
-                    observer=observer,
-                    round_number=round_number,
-                )
-                await observer.tool_result(executed_call, tool_result)
+            for call_index, call in enumerate(tool_calls):
+                try:
+                    executed_call, tool_result = await self._execute_tool_call(
+                        call,
+                        events=events,
+                        round_number=round_number,
+                    )
+                except asyncio.CancelledError:
+                    # Complete every proposed call in the journal so a stopped
+                    # turn can be resumed without dangling function calls.
+                    for pending in tool_calls[call_index:]:
+                        self.session.append(
+                            {
+                                "type": "tool",
+                                "tool_call_id": pending.get("id"),
+                                "name": pending.get("function", {}).get("name"),
+                                "args": parse_tool_arguments(pending),
+                                "is_error": True,
+                                "result": "Run cancelled. Execution may be incomplete; check state before retrying.",
+                            }
+                        )
+                    raise
                 tool_entry = {
                     "type": "tool",
                     "tool_call_id": executed_call.get("id"),
@@ -1647,7 +1402,7 @@ class Agent:
             # the synthetic user first, then performs the normal pre-generation
             # compaction with that message included.
             if not self._has_pending_steer():
-                await self.maybe_compact("threshold", observer=observer)
+                await self.maybe_compact("threshold", events=events)
             next_reason = "tool"
             next_kind = ""
 
@@ -1659,10 +1414,15 @@ class Agent:
             {"round": capped_rounds, "warning": "max_tool_rounds"},
             reason="retry",
             kind="max_tool_rounds",
-            observer=observer,
+            events=events,
         )
         assistant = normalize_assistant(response_after.value.get("assistant"))
-        entry = {"type": "assistant", "text": assistant["text"], "tool_calls": [], "warning": "max_tool_rounds"}
+        entry = {
+            "type": "assistant",
+            "text": assistant["text"],
+            "tool_calls": [],
+            "warning": "max_tool_rounds",
+        }
         if assistant["reasoning"]:
             entry["reasoning"] = assistant["reasoning"]
         preserve_provider_state(entry, assistant)
@@ -1674,7 +1434,7 @@ class Agent:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         model: str,
-        observer: RunObserver,
+        events: Events,
         round_number: int = 0,
         reason: str = "",
         generation_kind: str = "",
@@ -1709,11 +1469,7 @@ class Agent:
             """
 
             nonlocal active_block_kind, tool_block_started
-            if (
-                not tool_block_started
-                and self._has_pending_steer()
-                and kind != active_block_kind
-            ):
+            if not tool_block_started and self._has_pending_steer() and kind != active_block_kind:
                 event = StreamEvent(
                     kind=kind,
                     delta=delta,
@@ -1740,103 +1496,105 @@ class Agent:
                 # can receive a matching result before a steer is inserted.
                 tool_block_started = True
 
-        async for chunk in self.client.stream_chat(messages, tools=tools, model=model):
-            choice = (chunk.get("choices") or [{}])[0]
-            delta = choice.get("delta") or {}
-            state_update = chunk.get("provider_state", delta.get("provider_state"))
-            if state_update is not None:
-                provider_state = copy.deepcopy(state_update)
-            reasoning = reasoning_text_from_delta(delta)
-            content = delta.get("content")
-            tool_deltas = delta.get("tool_calls") or []
-            if reasoning:
-                begin_block(
-                    "reasoning",
-                    reasoning,
-                    "".join(reasoning_parts) + reasoning,
-                )
-                await self._emit_stream_event(
-                    "reasoning",
-                    reasoning,
-                    "".join(reasoning_parts) + reasoning,
-                    {"model": model, "round": round_number, "generation_kind": generation_kind},
-                    reason=reason,
-                    assistant=partial_assistant(),
-                    observer=observer,
-                )
-                reasoning_parts.append(reasoning)
-                await observer.reasoning(reasoning)
-            if content:
-                begin_block("text", content, "".join(text_parts) + content)
-                await self._emit_stream_event(
-                    "text",
-                    content,
-                    "".join(text_parts) + content,
-                    {"model": model, "round": round_number, "generation_kind": generation_kind},
-                    reason=reason,
-                    assistant=partial_assistant(),
-                    observer=observer,
-                )
-                text_parts.append(content)
-                await observer.text(content)
-            for call_delta in tool_deltas:
-                index = int(call_delta.get("index", 0))
-                current = tool_calls.setdefault(
-                    index,
-                    {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
-                )
-                if call_delta.get("id"):
-                    current["id"] = call_delta["id"]
-                if call_delta.get("type"):
-                    current["type"] = call_delta["type"]
-                function_delta = call_delta.get("function") or {}
-                if function_delta.get("name"):
-                    current["function"]["name"] += function_delta["name"]
-                if function_delta.get("arguments"):
-                    current["function"]["arguments"] += function_delta["arguments"]
-                current_call = {
-                    "id": current.get("id") or f"call_{index}",
-                    "type": current.get("type"),
-                    "function": dict(current["function"]),
-                }
-                begin_block("tool_call", call_delta, current_call)
-                await self._emit_stream_event(
-                    "tool_call",
-                    call_delta,
-                    current_call,
-                    {
-                        "model": model,
-                        "round": round_number,
-                        "generation_kind": generation_kind,
-                        "index": index,
-                    },
-                    reason=reason,
-                    assistant=partial_assistant(),
-                    observer=observer,
-                )
-                name_delta = function_delta.get("name") or ""
-                arguments_delta = function_delta.get("arguments") or ""
-                if name_delta or arguments_delta:
-                    tool_name = current["function"]["name"]
-                    tool_description = ""
-                    if tool_name in self.tools:
-                        tool_description = as_tool(tool_name, self.tools[tool_name]).description
-                    event = {
-                        "index": index,
-                        "call": current_call,
-                        "tool_name": tool_name,
-                        "tool_description": tool_description,
-                        "name_delta": name_delta,
-                        "arguments_delta": arguments_delta,
-                        "arguments": current["function"]["arguments"],
-                        "display_key": f"tool-index:{index}",
+        stream_id = uuid.uuid4().hex
+        async with aclosing(self.client.stream_chat(messages, tools=tools, model=model)) as stream:
+            async for chunk in stream:
+                choice = (chunk.get("choices") or [{}])[0]
+                delta = choice.get("delta") or {}
+                state_update = chunk.get("provider_state", delta.get("provider_state"))
+                if state_update is not None:
+                    provider_state = copy.deepcopy(state_update)
+                reasoning = reasoning_text_from_delta(delta)
+                content = delta.get("content")
+                tool_deltas = delta.get("tool_calls") or []
+                if reasoning:
+                    begin_block(
+                        "reasoning",
+                        reasoning,
+                        "".join(reasoning_parts) + reasoning,
+                    )
+                    await self._emit_stream_event(
+                        "reasoning",
+                        reasoning,
+                        "".join(reasoning_parts) + reasoning,
+                        {"model": model, "round": round_number, "generation_kind": generation_kind},
+                        reason=reason,
+                        assistant=partial_assistant(),
+                        events=events,
+                    )
+                    reasoning_parts.append(reasoning)
+                    await events.emit("reasoning", text=reasoning)
+                if content:
+                    begin_block("text", content, "".join(text_parts) + content)
+                    await self._emit_stream_event(
+                        "text",
+                        content,
+                        "".join(text_parts) + content,
+                        {"model": model, "round": round_number, "generation_kind": generation_kind},
+                        reason=reason,
+                        assistant=partial_assistant(),
+                        events=events,
+                    )
+                    text_parts.append(content)
+                    await events.emit("text", text=content)
+                for call_delta in tool_deltas:
+                    index = int(call_delta.get("index", 0))
+                    current = tool_calls.setdefault(
+                        index,
+                        {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                    )
+                    if call_delta.get("id"):
+                        current["id"] = call_delta["id"]
+                    if call_delta.get("type"):
+                        current["type"] = call_delta["type"]
+                    function_delta = call_delta.get("function") or {}
+                    if function_delta.get("name"):
+                        current["function"]["name"] += function_delta["name"]
+                    if function_delta.get("arguments"):
+                        current["function"]["arguments"] += function_delta["arguments"]
+                    current_call = {
+                        "id": current.get("id") or f"call_{stream_id}_{index}",
+                        "type": current.get("type"),
+                        "function": dict(current["function"]),
                     }
-                    await observer.tool_call_text(current_call, event)
+                    begin_block("tool_call", call_delta, current_call)
+                    await self._emit_stream_event(
+                        "tool_call",
+                        call_delta,
+                        current_call,
+                        {
+                            "model": model,
+                            "round": round_number,
+                            "generation_kind": generation_kind,
+                            "index": index,
+                        },
+                        reason=reason,
+                        assistant=partial_assistant(),
+                        events=events,
+                    )
+                    name_delta = function_delta.get("name") or ""
+                    arguments_delta = function_delta.get("arguments") or ""
+                    if name_delta or arguments_delta:
+                        tool_name = current["function"]["name"]
+                        tool_description = ""
+                        if tool_name in self.tools:
+                            tool_description = as_tool(tool_name, self.tools[tool_name]).description
+                        event = {
+                            "index": index,
+                            "call": current_call,
+                            "tool_name": tool_name,
+                            "tool_description": tool_description,
+                            "name_delta": name_delta,
+                            "arguments_delta": arguments_delta,
+                            "arguments": current["function"]["arguments"],
+                            "display_key": f"tool-stream:{stream_id}:{index}",
+                        }
+                        await events.emit("tool_call_text", call=current_call, preview=event)
         ordered_calls = []
         for index in sorted(tool_calls):
             call = tool_calls[index]
             if not call.get("id"):
-                call["id"] = f"call_{index}"
+                call["id"] = f"call_{stream_id}_{index}"
             ordered_calls.append(call)
         assistant = {
             "text": "".join(text_parts),
@@ -1847,7 +1605,9 @@ class Agent:
             assistant["provider_state"] = provider_state
         return assistant
 
-    def make_tool_call(self, name: str, args: dict[str, Any] | None = None, call_id: str | None = None) -> dict[str, Any]:
+    def make_tool_call(
+        self, name: str, args: dict[str, Any] | None = None, call_id: str | None = None
+    ) -> dict[str, Any]:
         return {
             "id": call_id or f"call_{uuid.uuid4().hex[:12]}",
             "type": "function",
@@ -1862,33 +1622,37 @@ class Agent:
         name: str,
         args: dict[str, Any] | None = None,
         *,
-        observer: RunObserver | None = None,
+        events: Events | None = None,
         round_number: int = 0,
         parent_call: dict[str, Any] | None = None,
         reason: str = "program",
         depth: int = 0,
     ) -> ToolResult:
+        if self._closed:
+            raise RuntimeError("Agent is closed")
         _call, result = await self._execute_tool_call(
             self.make_tool_call(name, args),
-            observer=observer or RunObserver(),
+            events=Events.wrap(events),
             round_number=round_number,
             reason=reason,
             parent_call=parent_call,
             depth=depth,
-            emit_result=True,
         )
         return result
 
     async def _execute_tool_call(
         self,
         call: dict[str, Any],
-        observer: RunObserver,
+        events: Events,
         round_number: int = 0,
         reason: str = "tool",
         parent_call: dict[str, Any] | None = None,
         depth: int = 0,
-        emit_result: bool = False,
     ) -> tuple[dict[str, Any], ToolResult]:
+        original_id = str(call.get("id") or "")
+        events = events.for_call(
+            str(call.get("id") or ""), str((parent_call or {}).get("id") or "")
+        )
         tool_name = str(call.get("function", {}).get("name") or "")
         meta = {
             "round": round_number,
@@ -1902,21 +1666,18 @@ class Agent:
         before = await self.emit_hook(
             "tool",
             "before",
-            {"call": call, "result": None, "is_error": False, "meta": {}},
+            {"call": call, "result": None},
             meta,
             reason=reason,
             kind=tool_name,
-            observer=observer,
+            events=events,
         )
         call = sanitize_tool_call(before.value.get("call", call))
+        call["id"] = original_id
         blocked_result = before.value.get("result")
-        await observer.tool_start(call)
+        await events.emit("tool_start", call=call)
         if blocked_result is not None:
-            result = normalize_tool_result(
-                blocked_result,
-                is_error=bool(before.value.get("is_error", False)),
-                meta=before.value.get("meta") if isinstance(before.value.get("meta"), dict) else None,
-            )
+            result = normalize_tool_result(blocked_result)
         else:
             name = call.get("function", {}).get("name")
             args = parse_tool_arguments(call)
@@ -1933,16 +1694,19 @@ class Agent:
                 tool = as_tool(name, self.tools[name])
                 try:
                     kwargs = dict(args)
-                    if observer.on_tool_output and accepts_on_output(tool.func):
+                    if accepts_on_output(tool.func):
+
                         async def output(text: str, stream_name: str) -> None:
-                            await observer.tool_output(call, text, stream_name)
+                            await events.emit(
+                                "tool_output", call=call, text=text, stream=stream_name
+                            )
 
                         kwargs["on_output"] = output
                     if accepts_tool_context(tool.func):
                         kwargs["tool_context"] = ToolContext(
                             agent=self,
                             call=call,
-                            observer=observer,
+                            events=events,
                             round_number=round_number,
                             reason=reason,
                             depth=depth,
@@ -1951,7 +1715,9 @@ class Agent:
                     value = await tool(**kwargs)
                     result = normalize_tool_result(value)
                 except Exception as exc:
-                    result = ToolResult(f"Tool {name} failed: {type(exc).__name__}: {exc}", is_error=True)
+                    result = ToolResult(
+                        f"Tool {name} failed: {type(exc).__name__}: {exc}", is_error=True
+                    )
         final_tool_name = str(call.get("function", {}).get("name") or "")
         after_meta = {
             "round": round_number,
@@ -1965,29 +1731,17 @@ class Agent:
         after = await self.emit_hook(
             "tool",
             "after",
-            {"call": call, "result": result.text, "is_error": result.is_error, "meta": result.meta},
+            {"call": call, "result": result},
             after_meta,
             reason=reason,
             kind=final_tool_name,
-            observer=observer,
+            events=events,
         )
+        call["id"] = original_id
         final = normalize_tool_result(
-            after.value.get("result", result.text),
-            is_error=bool(after.value.get("is_error", result.is_error)),
-            meta=after.value.get("meta") if isinstance(after.value.get("meta"), dict) else result.meta,
+            after.value.get("result", result),
+            is_error=result.is_error,
+            meta=result.meta,
         )
-        if emit_result:
-            await observer.tool_result(call, final)
+        await events.emit("tool_result", call=call, result=final)
         return call, final
-
-
-def import_python_file(path: str | os.PathLike[str]) -> ModuleType:
-    file_path = Path(path).resolve()
-    module_name = f"miki_ext_{abs(hash((str(file_path), time.time_ns())))}"
-    spec = importlib.util.spec_from_file_location(module_name, file_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Could not import extension: {path}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    spec.loader.exec_module(module)
-    return module

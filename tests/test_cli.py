@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import select
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,6 +21,7 @@ from miki.terminal import TerminalReporter, _context_title_body
 
 class CliFakeOpenAIHandler(BaseHTTPRequestHandler):
     requests: list[dict[str, Any]] = []
+    tool_stream_gate: threading.Event | None = None
 
     def log_message(self, format, *args):  # noqa: A002
         return
@@ -41,7 +44,8 @@ class CliFakeOpenAIHandler(BaseHTTPRequestHandler):
             return
         messages = payload.get("messages", [])
         if payload.get("stream") and any(
-            "Condense the supplied session prefix into durable working memory" in str(message.get("content", ""))
+            "Condense the supplied session prefix into durable working memory"
+            in str(message.get("content", ""))
             for message in messages
         ):
             self._send_sse({"choices": [{"delta": {"content": "compact summary"}}]})
@@ -67,7 +71,10 @@ class CliFakeOpenAIHandler(BaseHTTPRequestHandler):
                                         "index": 0,
                                         "id": "call_shell",
                                         "type": "function",
-                                        "function": {"name": "sh", "arguments": '{"command":"printf '},
+                                        "function": {
+                                            "name": "sh",
+                                            "arguments": '{"command":"printf ',
+                                        },
                                     }
                                 ]
                             }
@@ -137,6 +144,9 @@ class CliFakeOpenAIHandler(BaseHTTPRequestHandler):
         self.end_headers()
         for chunk in chunks:
             self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+            self.wfile.flush()
+            if self.tool_stream_gate and chunk["choices"][0].get("delta", {}).get("tool_calls"):
+                self.tool_stream_gate.wait(timeout=5)
         self.wfile.write(b"data: [DONE]\n\n")
 
     def _user_text(self, messages):
@@ -165,6 +175,7 @@ class CliFakeOpenAIHandler(BaseHTTPRequestHandler):
 class CliTests(unittest.TestCase):
     def setUp(self):
         CliFakeOpenAIHandler.requests = []
+        CliFakeOpenAIHandler.tool_stream_gate = None
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CliFakeOpenAIHandler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -178,9 +189,19 @@ class CliTests(unittest.TestCase):
 
     def run_cli(self, *args: str, cwd: str | None = None):
         env = os.environ.copy()
-        env["PYTHONPATH"] = os.getcwd()
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
         return subprocess.run(
-            [sys.executable, "-m", "miki", "--base-url", self.base_url, "--model", "cli-model", *args],
+            [
+                sys.executable,
+                "-m",
+                "miki",
+                "--no-config",
+                "--base-url",
+                self.base_url,
+                "--model",
+                "cli-model",
+                *args,
+            ],
             cwd=cwd,
             env=env,
             text=True,
@@ -195,7 +216,9 @@ class CliTests(unittest.TestCase):
             result = self.run_cli("--session", str(session), "hello")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("cli ok", result.stdout)
-            entries = [json.loads(line) for line in session.read_text(encoding="utf-8").splitlines()]
+            entries = [
+                json.loads(line) for line in session.read_text(encoding="utf-8").splitlines()
+            ]
             self.assertEqual(entries[0]["type"], "user")
             self.assertEqual(entries[-1]["type"], "assistant")
             self.assertEqual(entries[-1]["text"], "cli ok")
@@ -211,7 +234,9 @@ class CliTests(unittest.TestCase):
             user_message = [message for message in messages if message["role"] == "user"][-1]
             self.assertEqual(user_message["content"][0], {"type": "text", "text": "inspect"})
             self.assertEqual(user_message["content"][1]["type"], "image_url")
-            self.assertTrue(user_message["content"][1]["image_url"]["url"].startswith("data:image/png;base64,"))
+            self.assertTrue(
+                user_message["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
+            )
 
     def test_cli_uses_model_preset_file(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -228,9 +253,19 @@ class CliTests(unittest.TestCase):
                 encoding="utf-8",
             )
             env = os.environ.copy()
-            env["PYTHONPATH"] = os.getcwd()
+            env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
             result = subprocess.run(
-                [sys.executable, "-m", "miki", "--preset", str(preset), "--session", str(session), "hello"],
+                [
+                    sys.executable,
+                    "-m",
+                    "miki",
+                    "--no-config",
+                    "--preset",
+                    str(preset),
+                    "--session",
+                    str(session),
+                    "hello",
+                ],
                 env=env,
                 text=True,
                 capture_output=True,
@@ -247,7 +282,7 @@ class CliTests(unittest.TestCase):
                 "def setup(agent):\n"
                 "    async def added(value: str):\n"
                 "        return value\n"
-                "    agent.tools['added'] = added\n",
+                "    agent.tool('added', added)\n",
                 encoding="utf-8",
             )
             session = Path(tmp) / "session.jsonl"
@@ -266,7 +301,7 @@ class CliTests(unittest.TestCase):
                 "def setup(agent):\n"
                 "    def add_context(event, agent):\n"
                 "        return None\n"
-                "    agent.add_hook('generation.before', add_context)\n",
+                "    agent.hook('generation.before', add_context)\n",
                 encoding="utf-8",
             )
             session = Path(tmp) / "session.jsonl"
@@ -275,7 +310,9 @@ class CliTests(unittest.TestCase):
             self.assertNotIn("hook generation.before", quiet.stdout)
 
             session = Path(tmp) / "session-hooks.jsonl"
-            visible = self.run_cli("--session", str(session), "--extension", str(ext), "--show-hooks", "hello")
+            visible = self.run_cli(
+                "--session", str(session), "--extension", str(ext), "--show-hooks", "hello"
+            )
             self.assertEqual(visible.returncode, 0, visible.stderr)
             self.assertIn("hook generation.before (user): add_context", visible.stdout)
 
@@ -286,7 +323,7 @@ class CliTests(unittest.TestCase):
                 "def setup(agent):\n"
                 "    def announce(event, agent):\n"
                 "        event.notify('## Index ready\\n\\n- 42 files')\n"
-                "    agent.add_hook('generation.before', announce)\n",
+                "    agent.hook('generation.before', announce)\n",
                 encoding="utf-8",
             )
             session = Path(tmp) / "session.jsonl"
@@ -310,14 +347,16 @@ class CliTests(unittest.TestCase):
                 "        event.value['assistant']['text'] = 'patched by generation.after'\n"
                 "    def after_response(event, agent):\n"
                 "        event.value['assistant']['text'] += ' + patched by response.after'\n"
-                "    agent.add_hook('response.before', before_response)\n"
-                "    agent.add_hook('generation.before', before_generation)\n"
-                "    agent.add_hook('generation.after', after_generation)\n"
-                "    agent.add_hook('response.after', after_response)\n",
+                "    agent.hook('response.before', before_response)\n"
+                "    agent.hook('generation.before', before_generation)\n"
+                "    agent.hook('generation.after', after_generation)\n"
+                "    agent.hook('response.after', after_response)\n",
                 encoding="utf-8",
             )
             session = Path(tmp) / "session.jsonl"
-            result = self.run_cli("--session", str(session), "--extension", str(ext), "--show-hooks", "hello")
+            result = self.run_cli(
+                "--session", str(session), "--extension", str(ext), "--show-hooks", "hello"
+            )
             self.assertEqual(result.returncode, 0, result.stderr)
             for hook in (
                 "hook response.before (user): before_response",
@@ -327,9 +366,13 @@ class CliTests(unittest.TestCase):
             ):
                 self.assertIn(hook, result.stdout)
             self.assertIn("patched by generation.after + patched by response.after", result.stdout)
-            entries = [json.loads(line) for line in session.read_text(encoding="utf-8").splitlines()]
+            entries = [
+                json.loads(line) for line in session.read_text(encoding="utf-8").splitlines()
+            ]
             self.assertEqual(entries[0]["text"], "rewritten by response.before")
-            self.assertEqual(entries[-1]["text"], "patched by generation.after + patched by response.after")
+            self.assertEqual(
+                entries[-1]["text"], "patched by generation.after + patched by response.after"
+            )
 
     def test_cli_show_hooks_prints_tool_hooks_and_rewritten_tool_call(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -345,22 +388,26 @@ class CliTests(unittest.TestCase):
                 "        call['function']['arguments'] = json.dumps({'value': 'rewritten'})\n"
                 "        event.value['call'] = call\n"
                 "    def after_tool(event, agent):\n"
-                "        event.value['result'] = 'after:' + event.value['result']\n"
-                "    agent.add_tool('added', added, 'Extension test tool.')\n"
-                "    agent.add_hook('tool.before', before_tool)\n"
-                "    agent.add_hook('tool.after', after_tool)\n",
+                "        event.value['result'].text = 'after:' + event.value['result'].text\n"
+                "    agent.tool('added', added, 'Extension test tool.')\n"
+                "    agent.hook('tool.before', before_tool)\n"
+                "    agent.hook('tool.after', after_tool)\n",
                 encoding="utf-8",
             )
             session = Path(tmp) / "session.jsonl"
-            result = self.run_cli("--session", str(session), "--extension", str(ext), "--show-hooks", "use added tool")
+            result = self.run_cli(
+                "--session", str(session), "--extension", str(ext), "--show-hooks", "use added tool"
+            )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("hook tool.before (tool/added): before_tool", result.stdout)
             self.assertIn("hook tool.after (tool/added): after_tool", result.stdout)
-            self.assertIn("tool added - Extension test tool.", result.stdout)
+            self.assertIn("tool added", result.stdout)
             self.assertIn('value: "rewritten"', result.stdout)
             self.assertIn("after:tool:rewritten", result.stdout)
             self.assertIn("tool ok", result.stdout)
-            entries = [json.loads(line) for line in session.read_text(encoding="utf-8").splitlines()]
+            entries = [
+                json.loads(line) for line in session.read_text(encoding="utf-8").splitlines()
+            ]
             tool_entry = [entry for entry in entries if entry.get("type") == "tool"][0]
             self.assertEqual(tool_entry["name"], "added")
             self.assertEqual(tool_entry["args"], {"value": "rewritten"})
@@ -375,8 +422,8 @@ class CliTests(unittest.TestCase):
                 "        event.value['reason'] = 'manual-hook'\n"
                 "    def after_compact(event, agent):\n"
                 "        event.value['entry']['summary'] += ' patched'\n"
-                "    agent.add_hook('compact.before', before_compact)\n"
-                "    agent.add_hook('compact.after', after_compact)\n",
+                "    agent.hook('compact.before', before_compact)\n"
+                "    agent.hook('compact.after', after_compact)\n",
                 encoding="utf-8",
             )
             session = Path(tmp) / "session.jsonl"
@@ -391,18 +438,24 @@ class CliTests(unittest.TestCase):
                 + "\n",
                 encoding="utf-8",
             )
-            result = self.run_cli("--session", str(session), "--extension", str(ext), "--show-hooks", "--compact")
+            result = self.run_cli(
+                "--session", str(session), "--extension", str(ext), "--show-hooks", "--compact"
+            )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("hook compact.before (manual): before_compact", result.stdout)
             self.assertIn("hook compact.after (manual-hook): after_compact", result.stdout)
             self.assertIn("compact prompt summary - cli-model", result.stdout)
             self.assertIn("system:\nYou are Miki, a minimal coding agent.", result.stdout)
-            self.assertIn("Condense the supplied session prefix into durable working memory", result.stdout)
+            self.assertIn(
+                "Condense the supplied session prefix into durable working memory", result.stdout
+            )
             self.assertIn("Trigger: manual-hook", result.stdout)
             self.assertIn("compact output", result.stdout)
             self.assertIn("compact summary patched", result.stdout)
             self.assertIn("compact saved manual-hook", result.stdout)
-            entries = [json.loads(line) for line in session.read_text(encoding="utf-8").splitlines()]
+            entries = [
+                json.loads(line) for line in session.read_text(encoding="utf-8").splitlines()
+            ]
             compact = [entry for entry in entries if entry.get("type") == "compact"][-1]
             self.assertEqual(compact["reason"], "manual-hook")
             self.assertEqual(compact["summary"], "compact summary patched")
@@ -416,7 +469,7 @@ class CliTests(unittest.TestCase):
                 "        if not agent.state.get('queued_once'):\n"
                 "            agent.state['queued_once'] = True\n"
                 "            agent.queue_message('Please continue with the correction.', priority='high', kind='steer')\n"
-                "    agent.add_hook('generation.after', steer_once)\n",
+                "    agent.hook('generation.after', steer_once)\n",
                 encoding="utf-8",
             )
             session = Path(tmp) / "session.jsonl"
@@ -434,7 +487,7 @@ class CliTests(unittest.TestCase):
                 "            'role': 'user',\n"
                 "            'content': 'Additional Code extension context for the next assistant response. Do not answer this note directly.\\n\\n## Active Code Goal\\nпродолжи работу',\n"
                 "        })\n"
-                "    agent.add_hook('generation.before', inject)\n",
+                "    agent.hook('generation.before', inject)\n",
                 encoding="utf-8",
             )
             session = Path(tmp) / "session.jsonl"
@@ -461,7 +514,7 @@ class CliTests(unittest.TestCase):
             result = self.run_cli("--session", str(session), "use shell")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("tool ok", result.stdout)
-            self.assertIn("tool sh - Run a shell command.", result.stdout)
+            self.assertIn("tool sh", result.stdout)
             self.assertIn("command:\n$ printf miki-cli-tool", result.stdout)
             self.assertEqual(result.stdout.count("command:\n$ printf miki-cli-tool"), 1)
             self.assertNotIn('arguments: {"command":"printf miki-cli-tool"}', result.stdout)
@@ -478,15 +531,83 @@ class CliTests(unittest.TestCase):
             self.assertNotIn("model done", result.stdout)
             self.assertNotIn("assistant saved", result.stdout)
             self.assertNotIn("tool saved", result.stdout)
-            entries = [json.loads(line) for line in session.read_text(encoding="utf-8").splitlines()]
+            entries = [
+                json.loads(line) for line in session.read_text(encoding="utf-8").splitlines()
+            ]
             tool_entries = [entry for entry in entries if entry.get("type") == "tool"]
             self.assertEqual(len(tool_entries), 1)
             self.assertEqual(tool_entries[0]["name"], "sh")
             self.assertEqual(tool_entries[0]["args"], {"command": "printf miki-cli-tool"})
             self.assertIn("miki-cli-tool", tool_entries[0]["result"])
-            self.assertTrue(any(message.get("role") == "tool" for message in CliFakeOpenAIHandler.requests[-1]["messages"]))
+            self.assertTrue(
+                any(
+                    message.get("role") == "tool"
+                    for message in CliFakeOpenAIHandler.requests[-1]["messages"]
+                )
+            )
 
-    def test_tool_call_renderer_prints_incomplete_argument_json(self):
+    def test_cli_flushes_tool_preview_before_server_finishes_arguments(self):
+        gate = threading.Event()
+        CliFakeOpenAIHandler.tool_stream_gate = gate
+        with tempfile.TemporaryDirectory() as directory:
+            session = Path(directory) / "session.jsonl"
+            env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "miki",
+                    "--no-config",
+                    "--api",
+                    "openai",
+                    "--base-url",
+                    self.base_url,
+                    "--model",
+                    "cli-model",
+                    "--context-window",
+                    "4096",
+                    "--session",
+                    str(session),
+                    "use shell",
+                ],
+                cwd=directory,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            output = b""
+            try:
+                deadline = time.monotonic() + 3
+                while b"$ printf " not in output:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
+                        self.fail(f"No partial tool preview before the server resumed: {output!r}")
+                    chunk = os.read(process.stdout.fileno(), 8192)
+                    self.assertTrue(chunk, "CLI exited before showing the partial call")
+                    output += chunk
+                self.assertIsNone(process.poll())
+                self.assertFalse(
+                    any(
+                        json.loads(line)["type"] == "tool"
+                        for line in session.read_text().splitlines()
+                    )
+                )
+                gate.set()
+                rest, errors = process.communicate(timeout=5)
+                self.assertEqual(process.returncode, 0, errors.decode())
+                text = (output + rest).decode()
+                self.assertEqual(text.count("tool sh"), 1)
+                self.assertEqual(text.count("$ printf miki-cli-tool"), 1)
+                self.assertIn("tool ok", text)
+            finally:
+                gate.set()
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=5)
+                process.stdout.close()
+                process.stderr.close()
+
+    def test_tool_call_renderer_shows_incomplete_argument_json(self):
         reporter = TerminalReporter(color=False)
         call = {"id": "call_ls", "type": "function", "function": {"name": "ls", "arguments": ""}}
 
@@ -513,19 +634,24 @@ class CliTests(unittest.TestCase):
                     "arguments": '{"path":".miki"}',
                 },
             )
+            call["function"]["arguments"] = '{"path":".miki"}'
+            await reporter.tool_start(call)
             reporter.finish()
 
         output = StringIO()
         with redirect_stdout(output):
             asyncio.run(first_chunk())
-        self.assertIn('path: ".mi', output.getvalue())
+        self.assertIn("tool ls - List files.", output.getvalue())
+        self.assertTrue(output.getvalue().endswith('path: ".mi'))
 
         with redirect_stdout(output):
             asyncio.run(second_chunk())
         text = output.getvalue()
-        self.assertIn('tool ls - List files.', text)
+        self.assertIn("tool ls", text)
         self.assertIn('path: ".miki"', text)
-        self.assertNotIn('arguments:', text)
+        self.assertEqual(text.count("tool ls"), 1)
+        self.assertEqual(text.count("path:"), 1)
+        self.assertNotIn("arguments:", text)
 
     def test_tool_call_renderer_does_not_repeat_multiline_string_on_start(self):
         reporter = TerminalReporter(color=False)
@@ -536,7 +662,11 @@ class CliTests(unittest.TestCase):
             },
             ensure_ascii=False,
         )
-        call = {"id": "call_write", "type": "function", "function": {"name": "Write", "arguments": arguments}}
+        call = {
+            "id": "call_write",
+            "type": "function",
+            "function": {"name": "Write", "arguments": arguments},
+        }
 
         async def render():
             await reporter.tool_call_text(
@@ -557,8 +687,8 @@ class CliTests(unittest.TestCase):
             asyncio.run(render())
         text = output.getvalue()
         self.assertEqual(text.count('path: "/tmp/preload.js"'), 1)
-        self.assertEqual(text.count('content: "const x = 1;'), 1)
-        self.assertIn("const x = 1;\nconst y = 2;\n", text)
+        self.assertEqual(text.count("content:\n"), 1)
+        self.assertIn("  const x = 1;\n  const y = 2;\n", text)
         self.assertNotIn("\\nconst y", text)
 
     def test_tool_call_renderer_never_reprints_streamed_arguments_for_other_tools(self):
@@ -570,7 +700,11 @@ class CliTests(unittest.TestCase):
             },
             ensure_ascii=False,
         )
-        call = {"id": "call_edit", "type": "function", "function": {"name": "Edit", "arguments": arguments}}
+        call = {
+            "id": "call_edit",
+            "type": "function",
+            "function": {"name": "Edit", "arguments": arguments},
+        }
 
         async def render():
             await reporter.tool_call_text(
@@ -605,7 +739,7 @@ class CliTests(unittest.TestCase):
         with redirect_stdout(output):
             reporter._print_tool_arguments(text)
         rendered = output.getvalue()
-        self.assertIn('\x1b[33;1moldText:\x1b[0m', rendered)
+        self.assertIn("\x1b[33;1moldText:\x1b[0m", rendered)
         self.assertNotIn('\x1b[33;1m    "name":\x1b[0m', rendered)
         self.assertIn('\x1b[96m    "name": "pomodoro"\x1b[0m', rendered)
 
@@ -617,7 +751,9 @@ class CliTests(unittest.TestCase):
             self.assertIn("think step 1. think step 2.", result.stdout)
             self.assertIn("final answer", result.stdout)
             self.assertNotIn("---", result.stdout)
-            entries = [json.loads(line) for line in session.read_text(encoding="utf-8").splitlines()]
+            entries = [
+                json.loads(line) for line in session.read_text(encoding="utf-8").splitlines()
+            ]
             assistant_entries = [entry for entry in entries if entry.get("type") == "assistant"]
             self.assertEqual(assistant_entries[-1]["text"], "final answer")
             self.assertEqual(assistant_entries[-1]["reasoning"], "think step 1. think step 2.")

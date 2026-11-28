@@ -4,10 +4,11 @@ import json
 import os
 import re
 import sys
+from dataclasses import dataclass
 from typing import Any
 
-from .core import RunObserver
-from .tools import parse_tool_arguments
+from .events import Event, Events
+from .tools import ToolResult, parse_tool_arguments
 
 COLOR_ANSWER = "97;1"
 COLOR_REASONING = "38;5;213"
@@ -33,93 +34,6 @@ TOOL_KEY_LINE_RE = re.compile(r"^(\s*(?:-\s*)?[A-Za-z_][A-Za-z0-9_-]*:)(?: (.*))
 
 def use_color() -> bool:
     return sys.stdout.isatty() and not os.environ.get("NO_COLOR")
-
-
-def _json_string_prefix(text: str, start: int) -> tuple[str, int, bool]:
-    pos = start + 1
-    parts: list[str] = []
-    while pos < len(text):
-        char = text[pos]
-        if char == '"':
-            return "".join(parts), pos + 1, True
-        if char != "\\":
-            parts.append(char)
-            pos += 1
-            continue
-        if pos + 1 >= len(text):
-            return "".join(parts), pos, False
-        esc = text[pos + 1]
-        if esc in '"\\/':
-            parts.append(esc)
-            pos += 2
-        elif esc == "b":
-            parts.append("\b")
-            pos += 2
-        elif esc == "f":
-            parts.append("\f")
-            pos += 2
-        elif esc == "n":
-            parts.append("\n")
-            pos += 2
-        elif esc == "r":
-            parts.append("\r")
-            pos += 2
-        elif esc == "t":
-            parts.append("\t")
-            pos += 2
-        elif esc == "u":
-            digits = text[pos + 2 : pos + 6]
-            if len(digits) < 4 or not re.fullmatch(r"[0-9a-fA-F]{4}", digits):
-                return "".join(parts), pos, False
-            parts.append(chr(int(digits, 16)))
-            pos += 6
-        else:
-            parts.append(esc)
-            pos += 2
-    return "".join(parts), pos, False
-
-
-def _skip_ws(text: str, pos: int) -> int:
-    while pos < len(text) and text[pos].isspace():
-        pos += 1
-    return pos
-
-
-def _raw_value_prefix(text: str, start: int) -> tuple[str, int, bool]:
-    pos = start
-    in_string = False
-    escaped = False
-    stack: list[str] = []
-    while pos < len(text):
-        char = text[pos]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-            pos += 1
-            continue
-        if char == '"':
-            in_string = True
-            pos += 1
-            continue
-        if char in "[{":
-            stack.append("]" if char == "[" else "}")
-            pos += 1
-            continue
-        if stack:
-            if char == stack[-1]:
-                stack.pop()
-            pos += 1
-            if not stack:
-                return text[start:pos], pos, True
-            continue
-        if char in ",}":
-            return text[start:pos].rstrip(), pos, bool(text[start:pos].strip())
-        pos += 1
-    return text[start:].rstrip(), len(text), False
 
 
 def _format_multiline_value(value: str, indent: str) -> list[str]:
@@ -182,6 +96,103 @@ def _format_argument(name: str, value: Any) -> str:
     return "\n".join(_format_named_value(name, value)) + "\n"
 
 
+def _json_string_prefix(text: str, start: int) -> tuple[str, int, bool]:
+    pos = start + 1
+    parts: list[str] = []
+    while pos < len(text):
+        char = text[pos]
+        if char == '"':
+            return "".join(parts), pos + 1, True
+        if char != "\\":
+            parts.append(char)
+            pos += 1
+            continue
+        if pos + 1 >= len(text):
+            return "".join(parts), pos, False
+        esc = text[pos + 1]
+        if esc in '"\\/':
+            parts.append(esc)
+            pos += 2
+        elif esc == "b":
+            parts.append("\b")
+            pos += 2
+        elif esc == "f":
+            parts.append("\f")
+            pos += 2
+        elif esc == "n":
+            parts.append("\n")
+            pos += 2
+        elif esc == "r":
+            parts.append("\r")
+            pos += 2
+        elif esc == "t":
+            parts.append("\t")
+            pos += 2
+        elif esc == "u":
+            digits = text[pos + 2 : pos + 6]
+            if len(digits) < 4 or not re.fullmatch(r"[0-9a-fA-F]{4}", digits):
+                return "".join(parts), pos, False
+            codepoint = int(digits, 16)
+            if 0xD800 <= codepoint <= 0xDBFF:
+                pair = text[pos + 6 : pos + 12]
+                if len(pair) < 6:
+                    return "".join(parts), pos, False
+                if pair.startswith("\\u") and re.fullmatch(r"[0-9a-fA-F]{4}", pair[2:]):
+                    low = int(pair[2:], 16)
+                    if 0xDC00 <= low <= 0xDFFF:
+                        codepoint = 0x10000 + ((codepoint - 0xD800) << 10) + low - 0xDC00
+                        pos += 6
+            parts.append(chr(codepoint) if not 0xD800 <= codepoint <= 0xDFFF else "\ufffd")
+            pos += 6
+        else:
+            parts.append(esc)
+            pos += 2
+    return "".join(parts), pos, False
+
+
+def _skip_ws(text: str, pos: int) -> int:
+    while pos < len(text) and text[pos].isspace():
+        pos += 1
+    return pos
+
+
+def _raw_value_prefix(text: str, start: int) -> tuple[str, int, bool]:
+    pos = start
+    in_string = False
+    escaped = False
+    stack: list[str] = []
+    while pos < len(text):
+        char = text[pos]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            pos += 1
+            continue
+        if char == '"':
+            in_string = True
+            pos += 1
+            continue
+        if char in "[{":
+            stack.append("]" if char == "[" else "}")
+            pos += 1
+            continue
+        if stack:
+            if char == stack[-1]:
+                stack.pop()
+            pos += 1
+            if not stack:
+                return text[start:pos], pos, True
+            continue
+        if char in ",}":
+            return text[start:pos].rstrip(), pos, bool(text[start:pos].strip())
+        pos += 1
+    return text[start:].rstrip(), len(text), False
+
+
 def _render_partial_arguments(text: str) -> str:
     pos = _skip_ws(text, 0)
     if pos >= len(text):
@@ -204,12 +215,10 @@ def _render_partial_arguments(text: str) -> str:
             break
         pos = _skip_ws(text, pos)
         if pos >= len(text) or text[pos] != ":":
-            parts.append(f"{key}: ")
             break
         pos += 1
         pos = _skip_ws(text, pos)
         if pos >= len(text):
-            parts.append(f"{key}:\n$ " if key in SHELL_COMMAND_KEYS else f"{key}: ")
             break
         if text[pos] == '"':
             value, pos, value_closed = _json_string_prefix(text, pos)
@@ -280,7 +289,9 @@ def message_text(message: dict[str, Any]) -> str:
     return json.dumps(content, ensure_ascii=False, separators=(",", ":"))
 
 
-def context_injections(before: list[dict[str, Any]], after: list[dict[str, Any]]) -> list[dict[str, str]]:
+def context_injections(
+    before: list[dict[str, Any]], after: list[dict[str, Any]]
+) -> list[dict[str, str]]:
     events: list[dict[str, str]] = []
     for index, message in enumerate(after):
         role = str(message.get("role") or "?")
@@ -297,7 +308,9 @@ def context_injections(before: list[dict[str, Any]], after: list[dict[str, Any]]
             if added:
                 events.append({"role": role, "content": added, "change": "appended"})
         elif role == "system":
-            events.append({"role": role, "content": "[system prompt replaced]", "change": "replaced"})
+            events.append(
+                {"role": role, "content": "[system prompt replaced]", "change": "replaced"}
+            )
         else:
             events.append({"role": role, "content": new_text, "change": "replaced"})
     return events
@@ -315,6 +328,13 @@ def _context_title_body(text: str) -> tuple[str, str]:
     return "", stripped
 
 
+@dataclass
+class _ToolPreview:
+    name: str = ""
+    rendered: str = ""
+    arguments: dict[str, Any] | None = None
+
+
 class TerminalReporter:
     def __init__(self, color: bool = False):
         self.color = color
@@ -326,38 +346,49 @@ class TerminalReporter:
         self.tool_call_open = False
         self.tool_call_ends_newline = True
         self.streaming_tool_key = ""
-        self.shown_tool_calls: set[str] = set()
-        self.shown_tool_names: dict[str, str] = {}
-        self.rendered_tool_args: dict[str, str] = {}
-        self.streamed_tool_args: dict[str, dict[str, Any]] = {}
+        self._tool_previews: dict[str, _ToolPreview] = {}
         self.current_tool_output_streamed = False
         self.current_tool_output_ends_newline = True
         self.compact_open = False
         self.compact_stream_label = ""
 
-    def observer(self, show_hooks: bool = False) -> RunObserver:
-        return RunObserver(
-            on_text=self.text,
-            on_reasoning=self.reasoning,
-            on_tool_start=self.tool_start,
-            on_tool_call_text=self.tool_call_text,
-            on_tool_output=self.tool_output,
-            on_tool_result=self.tool_result,
-            on_synthetic_user=self.synthetic_user,
-            on_context_change=self.context_change,
-            on_compaction_start=self.compaction_start,
-            on_compaction_prompt=self.compaction_prompt,
-            on_compaction_reasoning=self.compaction_reasoning,
-            on_compaction_text=self.compaction_text,
-            on_compaction_end=self.compaction_end,
-            on_hook=self.hook_event if show_hooks else None,
-            on_notification=self.notification,
-        )
+    def events(self, show_hooks: bool = False) -> Events:
+        kinds = {
+            "text",
+            "reasoning",
+            "tool_start",
+            "tool_call_text",
+            "tool_output",
+            "tool_result",
+            "synthetic_user",
+            "context_change",
+            "compaction_start",
+            "compaction_prompt",
+            "compaction_reasoning",
+            "compaction_text",
+            "compaction_end",
+            "notification",
+        }
+        if show_hooks:
+            kinds.add("hook")
+        return Events(self, kinds=kinds)
+
+    async def __call__(self, event: Event) -> None:
+        from .common import maybe_await
+
+        method = getattr(self, "hook_event" if event.kind == "hook" else event.kind, None)
+        if callable(method):
+            await maybe_await(method(**event.data))
 
     def c(self, text: str, code: str) -> str:
         if not self.color:
             return text
         return f"\033[{code}m{text}\033[0m"
+
+    def notice(self, text: str) -> None:
+        self._open_block()
+        print(text, flush=True)
+        self.needs_gap = True
 
     def text(self, text: str) -> None:
         if self.reasoning_open:
@@ -375,7 +406,9 @@ class TerminalReporter:
             self.needs_gap = True
 
     def _open_block(self) -> None:
-        had_stream_block = self.reasoning_open or self.answer_open or self.tool_call_open or self.compact_open
+        had_stream_block = (
+            self.reasoning_open or self.answer_open or self.tool_call_open or self.compact_open
+        )
         if had_stream_block:
             if self.answer_open:
                 self.last_answer_text = "".join(self.current_answer_parts)
@@ -401,13 +434,13 @@ class TerminalReporter:
             self.answer_open = False
         print(self.c(text, COLOR_REASONING), end="", flush=True)
 
-    async def hook_event(self, event: dict[str, Any]) -> None:
+    async def hook_event(self, info: dict[str, Any]) -> None:
         self._open_block()
-        target = event.get("target", "?")
-        phase = event.get("phase", "?")
-        hook = event.get("hook", "?")
-        reason = str(event.get("reason") or "")
-        kind = str(event.get("kind") or "")
+        target = info.get("target", "?")
+        phase = info.get("phase", "?")
+        hook = info.get("hook", "?")
+        reason = str(info.get("reason") or "")
+        kind = str(info.get("kind") or "")
         suffix = ""
         if reason or kind:
             parts = [part for part in (reason, kind) if part]
@@ -415,11 +448,11 @@ class TerminalReporter:
         print(self.c(f"hook {target}.{phase}{suffix}: {hook}", COLOR_HOOK), flush=True)
         self.needs_gap = True
 
-    async def notification(self, event: dict[str, Any]) -> None:
+    async def notification(self, info: dict[str, Any]) -> None:
         self._open_block()
-        hook = str(event.get("hook") or "extension")
+        hook = str(info.get("hook") or "extension")
         print(self.c(f"extension notification · {hook}", COLOR_HOOK), flush=True)
-        print(str(event.get("text") or ""), flush=True)
+        print(str(info.get("text") or ""), flush=True)
         self.needs_gap = True
 
     async def synthetic_user(self, entry: dict[str, Any]) -> None:
@@ -429,7 +462,9 @@ class TerminalReporter:
         print(self.c(f"{kind}: {text}", COLOR_SYNTHETIC), flush=True)
         self.needs_gap = True
 
-    async def context_change(self, before: list[dict[str, Any]], after: list[dict[str, Any]]) -> None:
+    async def context_change(
+        self, before: list[dict[str, Any]], after: list[dict[str, Any]]
+    ) -> None:
         for injection in context_injections(before, after):
             await self.context_injection(injection)
 
@@ -448,13 +483,13 @@ class TerminalReporter:
             print(self.c(f"{label}: {body}", COLOR_CONTEXT), flush=True)
         self.needs_gap = True
 
-    async def compaction_start(self, event: dict[str, Any]) -> None:
+    async def compaction_start(self, info: dict[str, Any]) -> None:
         self._open_block()
-        reason = event.get("reason", "?")
-        old_count = event.get("old_count", "?")
-        keep_count = event.get("keep_count", "?")
-        estimated = event.get("estimated_tokens", "?")
-        window = event.get("context_window", "?")
+        reason = info.get("reason", "?")
+        old_count = info.get("old_count", "?")
+        keep_count = info.get("keep_count", "?")
+        estimated = info.get("estimated_tokens", "?")
+        window = info.get("context_window", "?")
         print(self.c(f"compact {reason}", COLOR_COMPACT), flush=True)
         print(
             self.c(
@@ -465,12 +500,12 @@ class TerminalReporter:
         )
         self.needs_gap = True
 
-    async def compaction_prompt(self, event: dict[str, Any]) -> None:
+    async def compaction_prompt(self, info: dict[str, Any]) -> None:
         self._open_block()
-        stage = event.get("stage", "?")
-        model = event.get("model", "?")
+        stage = info.get("stage", "?")
+        model = info.get("model", "?")
         print(self.c(f"compact prompt {stage} - {model}", COLOR_COMPACT), flush=True)
-        for message in event.get("messages") or []:
+        for message in info.get("messages") or []:
             role = str(message.get("role") or "?")
             content = message_text(message)
             print(self.c(f"{role}:", COLOR_COMPACT), flush=True)
@@ -499,11 +534,11 @@ class TerminalReporter:
         print(self.c(text, COLOR_COMPACT_TEXT), end="", flush=True)
         self.needs_gap = True
 
-    async def compaction_end(self, event: dict[str, Any]) -> None:
+    async def compaction_end(self, info: dict[str, Any]) -> None:
         self._open_block()
-        reason = event.get("reason", "?")
-        first_kept = event.get("first_kept", "?")
-        summary = str(event.get("summary") or "")
+        reason = info.get("reason", "?")
+        first_kept = info.get("first_kept", "?")
+        summary = str(info.get("summary") or "")
         print(
             self.c(
                 f"compact saved {reason}; first_kept={first_kept}; summary={len(summary.encode('utf-8'))} bytes",
@@ -512,9 +547,6 @@ class TerminalReporter:
             flush=True,
         )
         self.needs_gap = True
-
-    def _tool_key(self, call: dict[str, Any]) -> str:
-        return str(call.get("id") or "")
 
     def _tool_header(self, name: str, description: str = "") -> str:
         header = self.c("tool ", COLOR_TOOL_KEY) + self.c(name, COLOR_TOOL_NAME)
@@ -555,110 +587,96 @@ class TerminalReporter:
         self.last_answer_text = text
         self.needs_gap = True
 
-    async def tool_call_text(self, call: dict[str, Any], event: dict[str, Any]) -> None:
-        name_delta = str(event.get("name_delta") or "")
-        args_text = str(event.get("arguments") or "")
-        args_delta = str(event.get("arguments_delta") or "")
-        if not name_delta and not args_delta:
-            return
-        if name_delta and not args_delta and not args_text:
-            return
-        call_key = self._tool_key(call)
-        key = str(event.get("display_key") or call_key or event.get("index") or "")
-        if not self.tool_call_open or self.streaming_tool_key != key:
-            self._open_block()
-            name = str(event.get("tool_name") or call.get("function", {}).get("name") or "(unknown)")
-            description = str(event.get("tool_description") or "")
-            print(self._tool_header(name, description), flush=True)
-            self.tool_call_open = True
-            self.streaming_tool_key = key
-            self.shown_tool_calls.add(key)
-            self.shown_tool_names[key] = name
-            self.tool_call_ends_newline = True
+    async def tool_call_text(self, call: dict[str, Any], preview: dict[str, Any]) -> None:
+        call_key = str(call.get("id") or "")
+        key = str(preview.get("display_key") or call_key or f"index:{preview.get('index', 0)}")
+        state = self._tool_previews.setdefault(key, _ToolPreview())
         if call_key:
-            self.shown_tool_calls.add(call_key)
-            self.shown_tool_names.setdefault(call_key, self.shown_tool_names.get(key, ""))
-        rendered = _render_partial_arguments(args_text)
-        parsed_args = None
+            self._tool_previews[call_key] = state
+        name = str(preview.get("tool_name") or call.get("function", {}).get("name") or "(unknown)")
+        if not self.tool_call_open or self.streaming_tool_key != key or state.name != name:
+            self._open_block()
+            print(self._tool_header(name, str(preview.get("tool_description") or "")), flush=True)
+            self.tool_call_open = True
+            self.tool_call_ends_newline = True
+            self.streaming_tool_key = key
+            state.name = name
+        arguments = str(preview.get("arguments") or "")
         try:
-            parsed_args = json.loads(args_text)
-        except json.JSONDecodeError:
-            parsed_args = None
-        if isinstance(parsed_args, dict):
-            self.streamed_tool_args[key] = parsed_args
-            if call_key:
-                self.streamed_tool_args[call_key] = parsed_args
-        previous = self.rendered_tool_args.get(key, "")
-        if rendered == previous:
-            if call_key:
-                self.rendered_tool_args[call_key] = rendered
-            self.needs_gap = True
+            parsed = json.loads(arguments)
+        except ValueError:
+            parsed = None
+        if not isinstance(parsed, dict):
+            parsed = None
+        if parsed is not None and parsed == state.arguments:
             return
-        delta = rendered[len(previous) :] if rendered.startswith(previous) else rendered
-        if delta:
-            self._print_tool_arguments(delta)
-            self.tool_call_ends_newline = delta.endswith("\n")
-            self.rendered_tool_args[key] = rendered
-            if call_key:
-                self.rendered_tool_args[call_key] = rendered
+        # A complete first chunk can use the normal layout. Once a prefix is
+        # visible, keep its layout so later chunks only append new characters.
+        rendered = (
+            self._format_tool_arguments(parsed)
+            if parsed is not None and not state.rendered
+            else _render_partial_arguments(arguments)
+        )
+        state.arguments = parsed
+        suffix = (
+            rendered[len(state.rendered) :] if rendered.startswith(state.rendered) else rendered
+        )
+        if suffix:
+            self._print_tool_arguments(suffix)
+            self.tool_call_ends_newline = suffix.endswith("\n")
+        state.rendered = rendered
         self.needs_gap = True
 
     async def tool_start(self, call: dict[str, Any]) -> None:
+        active_preview = (
+            self._tool_previews.get(self.streaming_tool_key) if self.tool_call_open else None
+        )
         self._open_block()
         name = call.get("function", {}).get("name") or "(unknown)"
         args = parse_tool_arguments(call)
         self.current_tool_output_streamed = False
         self.current_tool_output_ends_newline = True
-        if self._tool_key(call) in self.shown_tool_calls:
-            key = self._tool_key(call)
-            shown_name = self.shown_tool_names.get(key)
-            if shown_name and shown_name != name:
-                print(self._tool_header(str(name)), flush=True)
-                self.shown_tool_names[key] = str(name)
-                self.tool_call_ends_newline = True
-            if args and self.streamed_tool_args.get(key) != args:
-                if not self.tool_call_ends_newline:
-                    print()
-                rendered = self._format_tool_arguments(args)
-                self._print_tool_arguments(rendered)
-                self.rendered_tool_args[key] = rendered
-                self.tool_call_ends_newline = rendered.endswith("\n")
-            if not self.tool_call_ends_newline:
-                print()
-                self.tool_call_ends_newline = True
-            self.needs_gap = True
-            return
-        print(self._tool_header(str(name)), flush=True)
-        if args:
+        preview = self._tool_previews.get(str(call.get("id") or ""))
+        if preview is None or preview is not active_preview or preview.name != name:
+            print(self._tool_header(str(name)), flush=True)
+        if args and (preview is None or preview.arguments != args):
             self._print_tool_arguments(self._format_tool_arguments(args))
+        if preview is not None:
+            self._tool_previews = {
+                key: value for key, value in self._tool_previews.items() if value is not preview
+            }
         self.needs_gap = True
 
-    async def tool_output(self, call: dict[str, Any], text: str, stream_name: str) -> None:
+    async def tool_output(self, call: dict[str, Any], text: str, stream: str) -> None:
         if not text:
             return
-        print(self.c(text, COLOR_STDERR) if stream_name == "stderr" else text, end="", flush=True)
+        print(self.c(text, COLOR_STDERR) if stream == "stderr" else text, end="", flush=True)
         self.current_tool_output_streamed = True
         self.current_tool_output_ends_newline = text.endswith("\n")
         self.needs_gap = True
 
-    def _tool_status(self, result: str) -> str:
-        for line in result.splitlines():
-            if line.startswith("[exit ") or line.startswith("[timed out "):
-                return line
-        return ""
-
-    async def tool_result(self, call: dict[str, Any], result: str) -> None:
+    async def tool_result(self, call: dict[str, Any], result: ToolResult) -> None:
         name = call.get("function", {}).get("name") or "(unknown)"
         if name == "sh":
-            status = self._tool_status(result)
+            meta = result.meta
+            status = (
+                f"[timed out after {meta['timeout']:g}s]"
+                if meta.get("timed_out")
+                else f"[exit {meta['exit_code']}]"
+                if "exit_code" in meta
+                else ""
+            )
             if self.current_tool_output_streamed and not self.current_tool_output_ends_newline:
                 print(flush=True)
             if status:
-                print(self.c(status, COLOR_STATUS_OK if status == "[exit 0]" else COLOR_STATUS_BAD), flush=True)
+                print(
+                    self.c(status, COLOR_STATUS_OK if status == "[exit 0]" else COLOR_STATUS_BAD),
+                    flush=True,
+                )
             self.needs_gap = True
             return
-        if result:
-            print(result.rstrip(), flush=True)
+        if result.text:
+            print(result.text.rstrip(), flush=True)
         else:
             print("(empty)", flush=True)
         self.needs_gap = True
@@ -677,3 +695,6 @@ class TerminalReporter:
             self.compact_stream_label = ""
         if self.needs_gap:
             print()
+        self._tool_previews.clear()
+        self.needs_gap = False
+        sys.stdout.flush()

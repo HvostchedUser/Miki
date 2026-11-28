@@ -30,7 +30,9 @@ def summary_fits(summary: str, limit: int) -> bool:
     return len(summary.encode("utf-8")) <= limit
 
 
-def compaction_instruction(reason: str, target_tokens: int, keep_count: int, retry: bool = False) -> str:
+def compaction_instruction(
+    reason: str, target_tokens: int, keep_count: int, retry: bool = False
+) -> str:
     retry_note = (
         "Retry: the previous memory draft was missing or over budget. Produce a shorter replacement "
         "and make sure the final response contains text.\n\n"
@@ -89,7 +91,9 @@ def compact_tool_call_for_prompt(call: Any) -> Any:
     function = compacted.get("function")
     if isinstance(function, dict):
         compacted_function = dict(function)
-        compacted_function["arguments"] = compact_tool_arguments(compacted_function.get("arguments", "{}"))
+        compacted_function["arguments"] = compact_tool_arguments(
+            compacted_function.get("arguments", "{}")
+        )
         compacted["function"] = compacted_function
     return compacted
 
@@ -112,13 +116,6 @@ def compact_entry_for_prompt(entry: dict[str, Any]) -> str:
     if isinstance(body.get("tool_calls"), list):
         body["tool_calls"] = [compact_tool_call_for_prompt(call) for call in body["tool_calls"]]
     return truncate_text(f"[{entry_id}] {entry_type}: {json_dumps(body)}", COMPACTION_ENTRY_LIMIT)
-
-
-def compact_entries_for_prompt(entries: list[dict[str, Any]]) -> str:
-    lines = []
-    for entry in entries:
-        lines.append(compact_entry_for_prompt(entry))
-    return "\n".join(lines)
 
 
 def compaction_request_messages(
@@ -272,9 +269,7 @@ def fallback_summary(
 ) -> str:
     del error
     visible_tail = [
-        entry
-        for entry in entries
-        if entry.get("type") in {"user", "assistant", "tool"}
+        entry for entry in entries if entry.get("type") in {"user", "assistant", "tool"}
     ][-10:]
     recent_header = "## Recent Activity (newest first)"
     prior_header = "## Prior Summary"
@@ -283,9 +278,7 @@ def fallback_summary(
         "Replay the provider checkpoint when accepted. Otherwise resume from "
         "this memory and the retained raw entries."
     )
-    fixed = "\n\n".join(
-        [recent_header, "", prior_header, "", tasks_header, tasks]
-    )
+    fixed = "\n\n".join([recent_header, "", prior_header, "", tasks_header, tasks])
     available = max(0, limit - len(fixed.encode("utf-8")))
 
     previous_text = previous.strip() if previous else "No previous summary was available."

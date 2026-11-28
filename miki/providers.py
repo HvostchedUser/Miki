@@ -11,8 +11,8 @@ from .provider_compaction import (
 )
 
 ClientFactory = Callable[..., Any]
-StatusHandler = Callable[[], dict[str, Any]]
-LoginHandler = Callable[[], dict[str, Any]]
+StatusHandler = Callable[..., dict[str, Any]]
+LoginHandler = Callable[..., dict[str, Any]]
 LoginStatusHandler = Callable[[str], dict[str, Any]]
 CompactionAdapterFactory = Callable[[Any], ProviderCompactionAdapter | None]
 
@@ -69,23 +69,41 @@ class Provider:
             )
         return adapter
 
-    def account_status(self) -> dict[str, Any]:
-        return self.account_status_handler() if self.account_status_handler else self._unsupported("account status")
+    def account_status(self, **options: Any) -> dict[str, Any]:
+        return (
+            self.account_status_handler(**options)
+            if self.account_status_handler
+            else self._unsupported("account status")
+        )
 
-    def start_login(self) -> dict[str, Any]:
-        return self.start_login_handler() if self.start_login_handler else self._unsupported("login")
+    def start_login(self, **options: Any) -> dict[str, Any]:
+        return (
+            self.start_login_handler(**options)
+            if self.start_login_handler
+            else self._unsupported("login")
+        )
 
     def login_status(self, login_id: str) -> dict[str, Any]:
-        return self.login_status_handler(login_id) if self.login_status_handler else self._unsupported("login")
+        return (
+            self.login_status_handler(login_id)
+            if self.login_status_handler
+            else self._unsupported("login")
+        )
 
     def cancel_login(self, login_id: str) -> dict[str, Any]:
-        return self.cancel_login_handler(login_id) if self.cancel_login_handler else self._unsupported("login")
+        return (
+            self.cancel_login_handler(login_id)
+            if self.cancel_login_handler
+            else self._unsupported("login")
+        )
 
-    def logout(self) -> dict[str, Any]:
-        return self.logout_handler() if self.logout_handler else self._unsupported("logout")
+    def logout(self, **options: Any) -> dict[str, Any]:
+        return (
+            self.logout_handler(**options) if self.logout_handler else self._unsupported("logout")
+        )
 
-    def usage(self) -> dict[str, Any]:
-        return self.usage_handler() if self.usage_handler else self._unsupported("usage")
+    def usage(self, **options: Any) -> dict[str, Any]:
+        return self.usage_handler(**options) if self.usage_handler else self._unsupported("usage")
 
     def _unsupported(self, capability: str) -> dict[str, Any]:
         return {
@@ -102,60 +120,6 @@ def _openai_client(**kwargs: Any) -> Any:
     return OpenAIClient(**kwargs)
 
 
-def _starlight_client(**kwargs: Any) -> Any:
-    from .client import StarlightClient
-
-    return StarlightClient(**kwargs)
-
-
-def _codex_client(**kwargs: Any) -> Any:
-    from .codex import CodexClient
-
-    return CodexClient(**kwargs)
-
-
-def _codex_compaction_adapter(client: Any) -> ProviderCompactionAdapter:
-    from .codex import CodexCompactionAdapter
-
-    return CodexCompactionAdapter(client)
-
-
-def _codex_account_status() -> dict[str, Any]:
-    from .codex import account_status
-
-    return account_status()
-
-
-def _codex_start_login() -> dict[str, Any]:
-    from .codex import start_login
-
-    return start_login()
-
-
-def _codex_login_status(login_id: str) -> dict[str, Any]:
-    from .codex import login_status
-
-    return login_status(login_id)
-
-
-def _codex_cancel_login(login_id: str) -> dict[str, Any]:
-    from .codex import cancel_login
-
-    return cancel_login(login_id)
-
-
-def _codex_logout() -> dict[str, Any]:
-    from .codex import logout
-
-    return logout()
-
-
-def _codex_usage() -> dict[str, Any]:
-    from .codex import usage
-
-    return usage()
-
-
 _PROVIDERS: dict[str, Provider] = {}
 
 
@@ -169,38 +133,31 @@ def register_provider(provider: Provider, *, replace: bool = False) -> Provider:
         raise ValueError("provider.id must be a non-empty lowercase identifier")
     settings_fields = tuple(provider.settings_fields)
     if len(set(settings_fields)) != len(settings_fields) or any(
-        not isinstance(field, str)
-        or re.fullmatch(r"[a-z][a-z0-9_]*", field) is None
+        not isinstance(field, str) or re.fullmatch(r"[a-z][a-z0-9_]*", field) is None
         for field in settings_fields
     ):
-        raise ValueError(
-            "provider.settings_fields must contain unique lowercase identifiers"
-        )
+        raise ValueError("provider.settings_fields must contain unique lowercase identifiers")
     if "base_url" in settings_fields and not provider.supports_base_url:
         raise ValueError(
-            "provider.settings_fields cannot include base_url when "
-            "supports_base_url is false"
+            "provider.settings_fields cannot include base_url when supports_base_url is false"
         )
     if "api_key" in settings_fields and not provider.supports_api_key:
         raise ValueError(
-            "provider.settings_fields cannot include api_key when "
-            "supports_api_key is false"
+            "provider.settings_fields cannot include api_key when supports_api_key is false"
         )
     starts_login = provider.start_login_handler is not None
     checks_login = provider.login_status_handler is not None
     if starts_login != checks_login:
         raise ValueError(
-            "provider login requires both start_login_handler and "
-            "login_status_handler"
+            "provider login requires both start_login_handler and login_status_handler"
         )
     if starts_login and provider.account_status_handler is None:
         raise ValueError(
             "provider login requires account_status_handler so clients can "
             "verify the resulting session"
         )
-    if (
-        provider.compaction_adapter_factory is not None
-        and not callable(provider.compaction_adapter_factory)
+    if provider.compaction_adapter_factory is not None and not callable(
+        provider.compaction_adapter_factory
     ):
         raise ValueError("provider.compaction_adapter_factory must be callable")
     if provider_id in _PROVIDERS and not replace:
@@ -221,8 +178,18 @@ def provider_ids() -> tuple[str, ...]:
     return tuple(_PROVIDERS)
 
 
-def get_provider(provider_id: str) -> Provider:
+def get_provider(provider_id: str, *, cwd=None) -> Provider:
     normalized = str(provider_id or "").strip().lower()
+    if normalized not in _PROVIDERS:
+        from .extensions import load_extension
+
+        try:
+            module = load_extension(normalized, cwd=cwd)
+        except FileNotFoundError:
+            pass
+        else:
+            if normalized not in _PROVIDERS and callable(getattr(module, "register", None)):
+                module.register()
     try:
         return _PROVIDERS[normalized]
     except KeyError as exc:
@@ -234,33 +201,28 @@ def create_provider_client(provider_id: str, **kwargs: Any) -> Any:
     return get_provider(provider_id).create_client(**kwargs)
 
 
-register_provider(Provider("openai", "OpenAI-compatible", _openai_client))
-register_provider(Provider("starlight", "Starlight", _starlight_client))
 register_provider(
     Provider(
-        id="codex",
-        display_name="ChatGPT (Codex)",
-        client_factory=_codex_client,
-        requires_login=True,
-        supports_api_key=False,
-        supports_base_url=False,
-        managed_credentials=True,
-        model_catalog_authoritative=True,
-        settings_fields=("model",),
-        account_status_handler=_codex_account_status,
-        start_login_handler=_codex_start_login,
-        login_status_handler=_codex_login_status,
-        cancel_login_handler=_codex_cancel_login,
-        logout_handler=_codex_logout,
-        usage_handler=_codex_usage,
-        compaction_adapter_factory=_codex_compaction_adapter,
+        "openai",
+        "OpenAI-compatible",
+        _openai_client,
+        settings_fields=(
+            "base_url",
+            "api_key",
+            "model",
+            "ca_file",
+            "api_key_file",
+            "timeout",
+            "retries",
+            "retry_delay",
+        ),
     )
 )
 
 
 __all__ = [
-    "CompactionAdapterFactory",
     "Provider",
+    "CompactionAdapterFactory",
     "ProviderCompactionAdapter",
     "ProviderCompactionRequest",
     "ProviderCompactionResult",

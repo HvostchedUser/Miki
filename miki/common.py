@@ -7,6 +7,13 @@ from typing import Any
 MAX_TOOL_OUTPUT = 50_000
 
 
+def rough_text_tokens(text: str) -> int:
+    if not text:
+        return 0
+    non_ascii = sum(ord(char) > 127 for char in text)
+    return max(1, (len(text) - non_ascii) // 4 + non_ascii)
+
+
 def json_default(value: Any) -> str:
     return repr(value)
 

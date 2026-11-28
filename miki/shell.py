@@ -6,7 +6,8 @@ import os
 import signal
 from typing import Any, Callable
 
-from ..core import maybe_await, truncate_text
+from .common import maybe_await, truncate_text
+from .tools import ToolResult
 
 
 async def sh(
@@ -14,7 +15,7 @@ async def sh(
     timeout: int | None = None,
     on_output: Callable[[str, str], Any] | None = None,
     cwd: str | None = None,
-) -> str:
+) -> ToolResult:
     """Run a shell command."""
     timeout_seconds: float | None = None
     if timeout is not None:
@@ -44,7 +45,9 @@ async def sh(
     stdout_parts: list[str] = []
     stderr_parts: list[str] = []
 
-    async def collect(reader: asyncio.StreamReader | None, stream_name: str, parts: list[str]) -> None:
+    async def collect(
+        reader: asyncio.StreamReader | None, stream_name: str, parts: list[str]
+    ) -> None:
         if reader is None:
             return
         while True:
@@ -102,11 +105,17 @@ async def sh(
         text += out
     if err:
         text += ("\n[stderr]\n" if out else "[stderr]\n") + err
-    return truncate_text(text)
+    return ToolResult(
+        truncate_text(text),
+        is_error=timed_out or process.returncode != 0,
+        meta={"exit_code": process.returncode, "timed_out": timed_out, "timeout": timeout_seconds},
+    )
 
 
-def setup(agent: Any) -> None:
-    async def run_sh(command: str, timeout: int | None = None, on_output: Callable[[str, str], Any] | None = None) -> str:
-        return await sh(command, timeout=timeout, on_output=on_output, cwd=getattr(agent, "cwd", None))
+def setup(ext: Any) -> None:
+    async def run_sh(
+        command: str, timeout: int | None = None, on_output: Callable[[str, str], Any] | None = None
+    ) -> ToolResult:
+        return await sh(command, timeout=timeout, on_output=on_output, cwd=ext.agent.cwd)
 
-    agent.add_tool("sh", run_sh, "Run a shell command.")
+    ext.tool("sh", run_sh, "Run a shell command.")

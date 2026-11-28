@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import os
 import time
@@ -39,27 +40,46 @@ class JsonlSession:
         return cls(session_path, entries)
 
     def entries(self) -> list[dict[str, Any]]:
-        return list(self._entries)
+        return copy.deepcopy(self._entries)
+
+    def record(self, owner: str, kind: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Append extension data without adding it to model context."""
+        if not owner or not kind:
+            raise ValueError("Extension records need an owner and kind")
+        # Fail before touching memory or disk if the record cannot be persisted.
+        json.dumps(data, allow_nan=False)
+        return self.append({"type": "record", "owner": owner, "kind": kind, "data": data})
+
+    def records(self, owner: str, kind: str | None = None) -> list[dict[str, Any]]:
+        return [
+            entry
+            for entry in self.entries()
+            if entry.get("type") == "record"
+            and entry.get("owner") == owner
+            and (kind is None or entry.get("kind") == kind)
+        ]
 
     def next_id(self) -> int:
-        numeric_ids = [entry.get("id") for entry in self._entries if isinstance(entry.get("id"), int)]
+        numeric_ids = [
+            entry.get("id") for entry in self._entries if isinstance(entry.get("id"), int)
+        ]
         return (max(numeric_ids) + 1) if numeric_ids else len(self._entries)
 
     def append(self, entry: dict[str, Any]) -> dict[str, Any]:
-        stored = dict(entry)
+        stored = copy.deepcopy(entry)
         stored.setdefault("id", self.next_id())
         stored.setdefault("time", time.time())
-        self._entries.append(stored)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(json_dumps(stored))
             handle.write("\n")
-        return stored
+        self._entries.append(stored)
+        return copy.deepcopy(stored)
 
     def latest_compact(self) -> dict[str, Any] | None:
         for entry in reversed(self._entries):
             if entry.get("type") == "compact":
-                return entry
+                return copy.deepcopy(entry)
         return None
 
     def latest_summary(self) -> str:
@@ -81,13 +101,14 @@ class JsonlSession:
     def active_entries(self) -> list[dict[str, Any]]:
         boundary = self.compaction_boundary()
         return [
-            entry
+            copy.deepcopy(entry)
             for entry in self._entries
-            if entry.get("type") != "compact" and int(entry.get("id", 0)) >= boundary
+            if entry.get("type") in {"user", "assistant", "tool"}
+            and int(entry.get("id", 0)) >= boundary
         ]
 
-    def enabled_extensions(self) -> list[str]:
-        enabled: list[str] = []
+    def enabled_extensions(self, defaults: list[str] | None = None) -> list[str]:
+        enabled = list(defaults or [])
         for entry in self._entries:
             if entry.get("type") != "extension":
                 continue
@@ -100,7 +121,9 @@ class JsonlSession:
                 enabled = [candidate for candidate in enabled if candidate != path]
         return enabled
 
-    def split_for_compaction(self, keep_last: int = 20) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    def split_for_compaction(
+        self, keep_last: int = 20
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         active = self.active_entries()
         if len(active) <= 1:
             return [], active
@@ -108,7 +131,11 @@ class JsonlSession:
         start = len(active) - keep_count
         while start > 0 and active[start].get("type") == "tool":
             start -= 1
-        if start > 0 and active[start - 1].get("type") == "assistant" and active[start - 1].get("tool_calls"):
+        if (
+            start > 0
+            and active[start - 1].get("type") == "assistant"
+            and active[start - 1].get("tool_calls")
+        ):
             start -= 1
         return active[:start], active[start:]
 

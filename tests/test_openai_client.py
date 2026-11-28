@@ -4,20 +4,21 @@ import asyncio
 import json
 import os
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 from miki import OpenAIClient
-from miki.client import APPROXIMATE_IMAGE_TOKENS, StarlightClient
-from miki.core import DEFAULT_BASE_URL, DEFAULT_MODEL
+from miki.client import DEFAULT_BASE_URL, DEFAULT_MODEL
 
 
 class FakeOpenAIHandler(BaseHTTPRequestHandler):
     requests: list[dict[str, Any]] = []
     mode = "normal"
     failures_left = 0
+    release_stream = threading.Event()
 
     def log_message(self, format, *args):  # noqa: A002
         return
@@ -64,10 +65,14 @@ class FakeOpenAIHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("content-type", "text/event-stream")
             self.end_headers()
-            if self.mode == "bad_stream_json":
+            if self.mode in {"bad_stream_json", "bad_completion_json"}:
                 self.wfile.write(b"data: {bad json\n\n")
                 return
             self.wfile.write(b'data: {"choices":[{"delta":{"content":"hel"}}]}\n\n')
+            if self.mode == "waiting_stream":
+                self.wfile.flush()
+                self.release_stream.wait(timeout=5)
+                return
             self.wfile.write(b'data: {"choices":[{"delta":{"content":"lo"}}]}\n\n')
             self.wfile.write(b"data: [DONE]\n\n")
             return
@@ -97,13 +102,17 @@ class OpenAIClientTests(unittest.TestCase):
         FakeOpenAIHandler.requests = []
         FakeOpenAIHandler.mode = "normal"
         FakeOpenAIHandler.failures_left = 0
+        FakeOpenAIHandler.release_stream = threading.Event()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeOpenAIHandler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         host, port = self.server.server_address
-        self.client = OpenAIClient(base_url=f"http://{host}:{port}/v1", api_key="test", model="fake-model", retry_delay=0)
+        self.client = OpenAIClient(
+            base_url=f"http://{host}:{port}/v1", api_key="test", model="fake-model", retry_delay=0
+        )
 
     def tearDown(self):
+        FakeOpenAIHandler.release_stream.set()
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=2)
@@ -116,6 +125,20 @@ class OpenAIClientTests(unittest.TestCase):
 
     def test_list_models(self):
         self.assertEqual(self.client.list_models()[0]["id"], "fake-model")
+
+    def test_closing_stream_unblocks_the_http_reader(self):
+        FakeOpenAIHandler.mode = "waiting_stream"
+        self.client.timeout = 2
+
+        async def consume():
+            stream = self.client.stream_chat([{"role": "user", "content": "hello"}])
+            first = await anext(stream)
+            self.assertEqual(first["choices"][0]["delta"]["content"], "hel")
+            started = time.monotonic()
+            await stream.aclose()
+            self.assertLess(time.monotonic() - started, 1)
+
+        asyncio.run(consume())
 
     def test_private_ca_is_used_for_https_requests(self):
         response = MagicMock()
@@ -150,18 +173,29 @@ class OpenAIClientTests(unittest.TestCase):
     def test_token_count_uses_root_tokenize_when_available(self):
         FakeOpenAIHandler.mode = "tokenize"
         self.assertEqual(self.client.token_count("hello"), 4)
-        self.assertEqual(FakeOpenAIHandler.requests[-1], {"content": "hello", "model": "fake-model"})
+        self.assertEqual(
+            FakeOpenAIHandler.requests[-1], {"content": "hello", "model": "fake-model"}
+        )
 
     def test_complete_text(self):
         result = asyncio.run(self.client.complete_text([{"role": "user", "content": "hi"}]))
-        self.assertEqual(result, "complete")
+        self.assertEqual(result, "hello")
         self.assertEqual(
             FakeOpenAIHandler.requests[-1],
-            {"model": "fake-model", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+            {
+                "model": "fake-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+            },
         )
 
     def test_complete_text_can_send_tool_choice(self):
-        tools = [{"type": "function", "function": {"name": "noop", "description": "No-op.", "parameters": {}}}]
+        tools = [
+            {
+                "type": "function",
+                "function": {"name": "noop", "description": "No-op.", "parameters": {}},
+            }
+        ]
         result = asyncio.run(
             self.client.complete_text(
                 [{"role": "user", "content": "hi"}],
@@ -169,7 +203,7 @@ class OpenAIClientTests(unittest.TestCase):
                 tool_choice="none",
             )
         )
-        self.assertEqual(result, "complete")
+        self.assertEqual(result, "hello")
         self.assertEqual(FakeOpenAIHandler.requests[-1]["tools"], tools)
         self.assertEqual(FakeOpenAIHandler.requests[-1]["tool_choice"], "none")
 
@@ -180,7 +214,7 @@ class OpenAIClientTests(unittest.TestCase):
                 max_output_tokens=321,
             )
         )
-        self.assertEqual(result, "complete")
+        self.assertEqual(result, "hello")
         self.assertEqual(FakeOpenAIHandler.requests[-1]["max_completion_tokens"], 321)
 
     def test_output_limit_tightens_configured_legacy_field(self):
@@ -244,7 +278,7 @@ class OpenAIClientTests(unittest.TestCase):
             retry_delay=0,
         )
         result = asyncio.run(client.complete_text([{"role": "user", "content": "hi"}]))
-        self.assertEqual(result, "complete")
+        self.assertEqual(result, "hello")
         self.assertEqual(
             FakeOpenAIHandler.requests[-1]["chat_template_kwargs"],
             {"preserve_thinking": True},
@@ -260,8 +294,42 @@ class OpenAIClientTests(unittest.TestCase):
         self.assertEqual(asyncio.run(collect()), ["hel", "lo"])
         self.assertEqual(
             FakeOpenAIHandler.requests[-1],
-            {"model": "fake-model", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+            {
+                "model": "fake-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+            },
         )
+
+    def test_stream_can_select_a_model_when_no_default_is_configured(self):
+        self.client.model = ""
+
+        async def collect():
+            return [
+                chunk
+                async for chunk in self.client.stream_chat([{"role": "user", "content": "hi"}])
+            ]
+
+        self.assertTrue(asyncio.run(collect()))
+        self.assertEqual(FakeOpenAIHandler.requests[-1]["model"], "fake-model")
+
+    def test_closing_stream_stops_its_worker(self):
+        stopped = threading.Event()
+
+        def stream_once(payload, control=None):
+            yield {"choices": [{"delta": {"content": "first"}}]}
+            while not control.cancelled:
+                stopped.wait(0.01)
+            stopped.set()
+
+        async def consume():
+            stream = self.client.stream_chat([{"role": "user", "content": "hi"}])
+            await anext(stream)
+            await stream.aclose()
+            self.assertTrue(await asyncio.to_thread(stopped.wait, 1))
+
+        with patch.object(self.client, "_stream_chat_once", side_effect=stream_once):
+            asyncio.run(consume())
 
     def test_stream_retry_remains_safe_after_role_only_frame(self):
         attempts = 0
@@ -322,19 +390,21 @@ class OpenAIClientTests(unittest.TestCase):
 
     def test_list_models_reports_invalid_json(self):
         FakeOpenAIHandler.mode = "bad_models_json"
-        with self.assertRaisesRegex(RuntimeError, "Invalid JSON from GET /models"):
+        with self.assertRaisesRegex(RuntimeError, "Invalid JSON from GET /v1/models"):
             self.client.list_models()
 
     def test_complete_text_reports_invalid_json(self):
         FakeOpenAIHandler.mode = "bad_completion_json"
-        with self.assertRaisesRegex(RuntimeError, "Invalid JSON from POST /chat/completions"):
+        with self.assertRaisesRegex(
+            RuntimeError, "Invalid streaming JSON from POST /chat/completions"
+        ):
             asyncio.run(self.client.complete_text([{"role": "user", "content": "hi"}]))
 
     def test_complete_text_retries_failed_requests(self):
         FakeOpenAIHandler.mode = "flaky_completion"
         FakeOpenAIHandler.failures_left = 5
         result = asyncio.run(self.client.complete_text([{"role": "user", "content": "hi"}]))
-        self.assertEqual(result, "complete")
+        self.assertEqual(result, "hello")
         self.assertEqual(len(FakeOpenAIHandler.requests), 6)
 
     def test_complete_text_does_not_retry_nonretryable_client_error(self):
@@ -362,45 +432,10 @@ class OpenAIClientTests(unittest.TestCase):
             async for _chunk in self.client.stream_chat([{"role": "user", "content": "hi"}]):
                 pass
 
-        with self.assertRaisesRegex(RuntimeError, "Invalid streaming JSON from POST /chat/completions"):
+        with self.assertRaisesRegex(
+            RuntimeError, "Invalid streaming JSON from POST /chat/completions"
+        ):
             asyncio.run(collect())
-
-    def test_starlight_suffix_estimate_does_not_count_image_base64_as_text(self):
-        client = StarlightClient(model="fake-model", session_id="test-session")
-        client._remote_ready = True
-        client._remote_usage = {"estimated_head_tokens": 100}
-        short = [{
-            "role": "user",
-            "content": [{
-                "type": "image_url",
-                "image_url": {"url": "data:image/jpeg;base64,AAAA"},
-            }],
-        }]
-        large = [{
-            "role": "user",
-            "content": [{
-                "type": "image_url",
-                "image_url": {"url": "data:image/jpeg;base64," + "A" * 1_000_000},
-            }],
-        }]
-
-        short_count = client.session_token_count(short)
-        large_count = client.session_token_count(large)
-
-        self.assertEqual(short_count, large_count)
-        self.assertGreaterEqual(short_count, 100 + APPROXIMATE_IMAGE_TOKENS)
-        self.assertLess(short_count, 2_000)
-
-        client._remote_messages = short
-        client._remote_message_ids = ["message-1"]
-        placeholder = [{
-            "role": "user",
-            "content": [{
-                "type": "image_url",
-                "image_url": {"url": "[image]"},
-            }],
-        }]
-        self.assertEqual(client.session_token_count(placeholder), 100)
 
 
 if __name__ == "__main__":
