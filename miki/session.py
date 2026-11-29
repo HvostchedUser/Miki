@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .common import json_dumps
+from .tools import ToolResult, parse_tool_arguments
 
 
 def resolve_session_path(session: str | os.PathLike[str] | None) -> Path:
@@ -75,6 +76,39 @@ class JsonlSession:
             handle.write("\n")
         self._entries.append(stored)
         return copy.deepcopy(stored)
+
+    def append_assistant(
+        self,
+        assistant: dict[str, Any],
+        *,
+        tool_calls: list[dict[str, Any]] | None = None,
+        invalid_tool_calls: list[dict[str, Any]] | None = None,
+        warning: str | None = None,
+    ) -> None:
+        # Journal only calls that the run accepted for execution.
+        entry = {"type": "assistant", "text": assistant["text"], "tool_calls": tool_calls or []}
+        if assistant.get("reasoning"):
+            entry["reasoning"] = assistant["reasoning"]
+        if "provider_state" in assistant:
+            entry["provider_state"] = assistant["provider_state"]
+        if invalid_tool_calls:
+            entry["invalid_tool_calls"] = invalid_tool_calls
+        if warning:
+            entry["warning"] = warning
+        self.append(entry)
+
+    def append_tool_result(self, call: dict[str, Any], result: ToolResult) -> None:
+        entry = {
+            "type": "tool",
+            "tool_call_id": call.get("id"),
+            "name": call.get("function", {}).get("name"),
+            "args": parse_tool_arguments(call),
+            "result": result.text,
+            "is_error": result.is_error,
+        }
+        if result.meta:
+            entry["meta"] = result.meta
+        self.append(entry)
 
     def latest_compact(self) -> dict[str, Any] | None:
         for entry in reversed(self._entries):

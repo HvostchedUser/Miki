@@ -28,7 +28,7 @@ from .compaction import CompactionResult, default_compact
 from .components import HOOKS, Components, ExtensionScope
 from .events import Events
 from .extensions import load_extension, resolve_extension
-from .model import ModelClient, reasoning_text_from_delta
+from .model import AssistantStream, ModelClient, reasoning_text_from_delta
 from .provider_compaction import (
     ProviderCompactionRequest,
     ProviderCompactionResult,
@@ -179,11 +179,6 @@ def normalize_assistant(value: Any) -> dict[str, Any]:
     if "provider_state" in assistant:
         normalized["provider_state"] = copy.deepcopy(assistant["provider_state"])
     return normalized
-
-
-def preserve_provider_state(entry: dict[str, Any], assistant: dict[str, Any]) -> None:
-    if "provider_state" in assistant:
-        entry["provider_state"] = copy.deepcopy(assistant["provider_state"])
 
 
 class Agent:
@@ -591,30 +586,6 @@ class Agent:
                     "kind": event.kind,
                 },
             )
-
-    async def _emit_stream_event(
-        self,
-        kind: str,
-        delta: Any,
-        current: Any,
-        meta: dict[str, Any] | None = None,
-        reason: str = "",
-        assistant: dict[str, Any] | None = None,
-        events: Events | None = None,
-    ) -> StreamEvent:
-        event = StreamEvent(
-            kind=kind,
-            delta=delta,
-            current=current,
-            reason=reason,
-            meta=self._event_meta(meta),
-        )
-        for hook in self.hooks["generation"]["stream"]:
-            await maybe_await(hook(event, self))
-            await self._emit_hook_notifications(event, hook, events)
-            if event.interrupt_reason is not None:
-                raise StreamInterrupt(event, assistant=assistant)
-        return event
 
     def enable_extension(self, path: str | os.PathLike[str], persist: bool = True) -> str:
         normalized = str(resolve_extension(path, Path(self.cwd)))
@@ -1166,12 +1137,11 @@ class Agent:
     async def _run(
         self,
         text: str,
-        images: list[str] | None = None,
-        events: Events | None = None,
-        max_tool_rounds: int | None = None,
-        overflow_retries: int = 4,
+        images: list[str] | None,
+        events: Events,
+        round_limit: int | None,
+        overflow_retries: int,
     ) -> str:
-        events = Events.wrap(events)
         response_before = await self.emit_hook(
             "response",
             "before",
@@ -1194,7 +1164,7 @@ class Agent:
         next_kind = ""
         turn_context_index: int | None = None
         turn_context_messages: list[dict[str, Any]] = []
-        while max_tool_rounds is None or round_number < max_tool_rounds:
+        while round_limit is None or round_number < round_limit:
             round_number += 1
             # A tool continuation is still part of the current user request.
             # Only urgent steering/recovery input may enter there; ordinary
@@ -1220,10 +1190,7 @@ class Agent:
                     *copy.deepcopy(turn_context_messages),
                     *messages[turn_context_index:],
                 ]
-            messages_before_generation_hook = copy.deepcopy(messages)
-            messages_before_hooks = (
-                copy.deepcopy(messages) if events.wants("context_change") else []
-            )
+            messages_before_hook = copy.deepcopy(messages)
             queued_kinds = [entry.get("kind") for entry in queued_entries if entry.get("kind")]
             generation_before = await self.emit_hook(
                 "generation",
@@ -1240,18 +1207,18 @@ class Agent:
             )
             request = generation_before.value
             messages = request.get("messages") or []
+            prefix_length = len(messages_before_hook)
             if (
                 not turn_context_messages
-                and len(messages) > len(messages_before_generation_hook)
-                and messages[: len(messages_before_generation_hook)]
-                == messages_before_generation_hook
+                and len(messages) > prefix_length
+                and messages[:prefix_length] == messages_before_hook
             ):
-                turn_context_index = len(messages_before_generation_hook)
+                turn_context_index = prefix_length
                 turn_context_messages = copy.deepcopy(messages[turn_context_index:])
             model = str(request.get("model") or self.model)
             tools = request.get("tools")
             if events.wants("context_change"):
-                await events.emit("context_change", before=messages_before_hooks, after=messages)
+                await events.emit("context_change", before=messages_before_hook, after=messages)
 
             try:
                 assistant = await self._stream_assistant(
@@ -1285,21 +1252,12 @@ class Agent:
                 raise
             except StreamInterrupt as exc:
                 assistant = normalize_assistant(exc.assistant)
-                final_text = assistant.get("text", "")
-                reasoning = assistant.get("reasoning", "")
+                final_text = assistant["text"]
                 steer_boundary = bool(exc.event.meta.get("steer_boundary"))
-                if final_text or reasoning or "provider_state" in assistant:
-                    entry: dict[str, Any] = {
-                        "type": "assistant",
-                        "text": final_text,
-                        "tool_calls": [],
-                    }
-                    if not steer_boundary:
-                        entry["warning"] = "stream_interrupted"
-                    if reasoning:
-                        entry["reasoning"] = reasoning
-                    preserve_provider_state(entry, assistant)
-                    self.session.append(entry)
+                if final_text or assistant["reasoning"] or "provider_state" in assistant:
+                    self.session.append_assistant(
+                        assistant, warning=None if steer_boundary else "stream_interrupted"
+                    )
                 if self._queued_messages:
                     next_reason = "queued"
                     next_kind = "steer_boundary" if steer_boundary else ""
@@ -1325,109 +1283,78 @@ class Agent:
             final_text = assistant["text"]
             tool_calls, invalid_tool_calls = self._sanitize_tool_calls(assistant["tool_calls"])
             assistant["tool_calls"] = tool_calls
-            reasoning = assistant.get("reasoning", "")
-            if not tool_calls:
-                if self._queued_messages:
-                    entry = {"type": "assistant", "text": final_text, "tool_calls": []}
-                    if reasoning:
-                        entry["reasoning"] = reasoning
-                    preserve_provider_state(entry, assistant)
-                    self.session.append(entry)
-                    next_reason = "queued"
-                    next_kind = "steer_boundary" if self._has_pending_steer() else ""
-                    continue
-                response_after = await self.emit_hook(
-                    "response",
-                    "after",
-                    {"assistant": assistant},
-                    {"round": round_number},
-                    reason=round_reason,
-                    kind=round_kind,
-                    events=events,
+            if tool_calls:
+                self.session.append_assistant(
+                    assistant, tool_calls=tool_calls, invalid_tool_calls=invalid_tool_calls
                 )
-                assistant = normalize_assistant(response_after.value.get("assistant"))
-                final_text = assistant.get("text", "")
-                reasoning = assistant.get("reasoning", "")
-                entry: dict[str, Any] = {"type": "assistant", "text": final_text, "tool_calls": []}
-                if reasoning:
-                    entry["reasoning"] = reasoning
-                preserve_provider_state(entry, assistant)
-                self.session.append(entry)
-                return final_text
+                await self._run_tool_calls(tool_calls, events, round_number)
+                # Include an urgent user message before compacting on the next round.
+                if not self._has_pending_steer():
+                    await self.maybe_compact("threshold", events=events)
+                next_reason, next_kind = "tool", ""
+                continue
+            if self._queued_messages:
+                self.session.append_assistant(assistant)
+                next_reason = "queued"
+                next_kind = "steer_boundary" if self._has_pending_steer() else ""
+                continue
+            return await self._finish_response(
+                assistant, round_number, events, reason=round_reason, kind=round_kind
+            )
 
-            entry = {"type": "assistant", "text": final_text, "tool_calls": tool_calls}
-            if reasoning:
-                entry["reasoning"] = reasoning
-            preserve_provider_state(entry, assistant)
-            if invalid_tool_calls:
-                entry["invalid_tool_calls"] = invalid_tool_calls
-            self.session.append(entry)
-            for call_index, call in enumerate(tool_calls):
-                try:
-                    executed_call, tool_result = await self._execute_tool_call(
-                        call,
-                        events=events,
-                        round_number=round_number,
-                    )
-                except asyncio.CancelledError:
-                    # Complete every proposed call in the journal so a stopped
-                    # turn can be resumed without dangling function calls.
-                    for pending in tool_calls[call_index:]:
-                        self.session.append(
-                            {
-                                "type": "tool",
-                                "tool_call_id": pending.get("id"),
-                                "name": pending.get("function", {}).get("name"),
-                                "args": parse_tool_arguments(pending),
-                                "is_error": True,
-                                "result": "Run cancelled. Execution may be incomplete; check state before retrying.",
-                            }
-                        )
-                    raise
-                tool_entry = {
-                    "type": "tool",
-                    "tool_call_id": executed_call.get("id"),
-                    "name": executed_call.get("function", {}).get("name"),
-                    "args": parse_tool_arguments(executed_call),
-                    "result": tool_result.text,
-                    "is_error": tool_result.is_error,
-                }
-                if tool_result.meta:
-                    tool_entry["meta"] = tool_result.meta
-                self.session.append(tool_entry)
-                if tool_result.meta.get("invalid_tool_arguments"):
-                    self._queue_tool_argument_recovery(executed_call, tool_result.text)
-            # Do not make an urgent user steer wait behind a potentially long
-            # context compaction.  The next loop iteration journals and emits
-            # the synthetic user first, then performs the normal pre-generation
-            # compaction with that message included.
-            if not self._has_pending_steer():
-                await self.maybe_compact("threshold", events=events)
-            next_reason = "tool"
-            next_kind = ""
+        return await self._finish_response(
+            {"text": final_text, "reasoning": "", "tool_calls": []},
+            round_number,
+            events,
+            reason="retry",
+            kind="max_tool_rounds",
+            warning="max_tool_rounds",
+        )
 
-        capped_rounds = max_tool_rounds if max_tool_rounds is not None else round_number
+    async def _finish_response(
+        self,
+        assistant: dict[str, Any],
+        round_number: int,
+        events: Events,
+        *,
+        reason: str,
+        kind: str,
+        warning: str | None = None,
+    ) -> str:
+        meta: dict[str, Any] = {"round": round_number}
+        if warning:
+            meta["warning"] = warning
         response_after = await self.emit_hook(
             "response",
             "after",
-            {"assistant": {"text": final_text, "reasoning": "", "tool_calls": []}},
-            {"round": capped_rounds, "warning": "max_tool_rounds"},
-            reason="retry",
-            kind="max_tool_rounds",
+            {"assistant": assistant},
+            meta,
+            reason=reason,
+            kind=kind,
             events=events,
         )
         assistant = normalize_assistant(response_after.value.get("assistant"))
-        entry = {
-            "type": "assistant",
-            "text": assistant["text"],
-            "tool_calls": [],
-            "warning": "max_tool_rounds",
-        }
-        if assistant["reasoning"]:
-            entry["reasoning"] = assistant["reasoning"]
-        preserve_provider_state(entry, assistant)
-        self.session.append(entry)
+        self.session.append_assistant(assistant, warning=warning)
         return assistant["text"]
+
+    async def _run_tool_calls(
+        self, calls: list[dict[str, Any]], events: Events, round_number: int
+    ) -> None:
+        for index, call in enumerate(calls):
+            try:
+                executed, result = await self._execute_tool_call(call, events, round_number)
+            except asyncio.CancelledError:
+                # A resumed session needs a matching result for every proposed call.
+                cancelled = ToolResult(
+                    "Run cancelled. Execution may be incomplete; check state before retrying.",
+                    is_error=True,
+                )
+                for pending in calls[index:]:
+                    self.session.append_tool_result(pending, cancelled)
+                raise
+            self.session.append_tool_result(executed, result)
+            if result.meta.get("invalid_tool_arguments"):
+                self._queue_tool_argument_recovery(executed, result.text)
 
     async def _stream_assistant(
         self,
@@ -1439,139 +1366,69 @@ class Agent:
         reason: str = "",
         generation_kind: str = "",
     ) -> dict[str, Any]:
-        text_parts: list[str] = []
-        reasoning_parts: list[str] = []
-        tool_calls: dict[int, dict[str, Any]] = {}
-        provider_state: Any = None
+        reply = AssistantStream()
         active_block_kind: str | None = None
         tool_block_started = False
 
-        def partial_assistant(include_tool_calls: bool = False) -> dict[str, Any]:
-            ordered = []
-            if include_tool_calls:
-                for index in sorted(tool_calls):
-                    ordered.append(tool_calls[index])
-            partial = {
-                "text": "".join(text_parts),
-                "reasoning": "".join(reasoning_parts),
-                "tool_calls": ordered,
-            }
-            if provider_state is not None:
-                partial["provider_state"] = copy.deepcopy(provider_state)
-            return partial
-
-        def begin_block(kind: str, delta: Any, current: Any) -> None:
-            """Yield to a pending steer before a new semantic block starts.
-
-            Same-kind deltas remain uninterrupted.  Once any tool-call JSON has
-            started, the provider response is allowed to finish so arguments
-            stay valid and every proposed call can receive a matching result.
-            """
-
+        async def before_delta(
+            kind: str,
+            delta: Any,
+            current_call: dict[str, Any] | None = None,
+            *,
+            index: int | None = None,
+        ) -> None:
             nonlocal active_block_kind, tool_block_started
-            if not tool_block_started and self._has_pending_steer() and kind != active_block_kind:
-                event = StreamEvent(
-                    kind=kind,
-                    delta=delta,
-                    current=current,
-                    reason=reason,
-                    meta=self._event_meta(
-                        {
-                            "model": model,
-                            "round": round_number,
-                            "generation_kind": generation_kind,
-                            "steer_boundary": True,
-                            "from_block": active_block_kind or "waiting",
-                            "to_block": kind,
-                        }
-                    ),
-                )
-                event.interrupt("User steer reached the next stream block boundary.")
-                raise StreamInterrupt(event, assistant=partial_assistant())
+            previous = active_block_kind
+            # A steer may preempt the next block until the first tool call starts.
+            steer = kind != previous and not tool_block_started and self._has_pending_steer()
             active_block_kind = kind
             if kind == "tool_call":
-                # Once any call JSON has been admitted, finish the provider
-                # response even if it emits unusual interleaved deltas. This
-                # guarantees that every proposed call remains parseable and
-                # can receive a matching result before a steer is inserted.
                 tool_block_started = True
 
-        stream_id = uuid.uuid4().hex
+            hooks = self.hooks["generation"]["stream"]
+            if not hooks and not steer:
+                return
+            meta = self._event_meta(
+                {"model": model, "round": round_number, "generation_kind": generation_kind}
+            )
+            current = (
+                current_call if current_call is not None else "".join(reply.parts[kind]) + delta
+            )
+            event = StreamEvent(kind, delta, current, reason=reason, meta=meta)
+            if steer:
+                meta.update(steer_boundary=True, from_block=previous or "waiting", to_block=kind)
+                event.interrupt("User steer reached the next stream block boundary.")
+                raise StreamInterrupt(event, assistant=reply.snapshot())
+            if index is not None:
+                meta["index"] = index
+            for hook in hooks:
+                await maybe_await(hook(event, self))
+                await self._emit_hook_notifications(event, hook, events)
+                if event.interrupt_reason is not None:
+                    raise StreamInterrupt(event, assistant=reply.snapshot())
+
         async with aclosing(self.client.stream_chat(messages, tools=tools, model=model)) as stream:
             async for chunk in stream:
                 choice = (chunk.get("choices") or [{}])[0]
                 delta = choice.get("delta") or {}
                 state_update = chunk.get("provider_state", delta.get("provider_state"))
                 if state_update is not None:
-                    provider_state = copy.deepcopy(state_update)
-                reasoning = reasoning_text_from_delta(delta)
-                content = delta.get("content")
-                tool_deltas = delta.get("tool_calls") or []
-                if reasoning:
-                    begin_block(
-                        "reasoning",
-                        reasoning,
-                        "".join(reasoning_parts) + reasoning,
-                    )
-                    await self._emit_stream_event(
-                        "reasoning",
-                        reasoning,
-                        "".join(reasoning_parts) + reasoning,
-                        {"model": model, "round": round_number, "generation_kind": generation_kind},
-                        reason=reason,
-                        assistant=partial_assistant(),
-                        events=events,
-                    )
-                    reasoning_parts.append(reasoning)
-                    await events.emit("reasoning", text=reasoning)
-                if content:
-                    begin_block("text", content, "".join(text_parts) + content)
-                    await self._emit_stream_event(
-                        "text",
-                        content,
-                        "".join(text_parts) + content,
-                        {"model": model, "round": round_number, "generation_kind": generation_kind},
-                        reason=reason,
-                        assistant=partial_assistant(),
-                        events=events,
-                    )
-                    text_parts.append(content)
-                    await events.emit("text", text=content)
-                for call_delta in tool_deltas:
+                    reply.provider_state = copy.deepcopy(state_update)
+                for kind, fragment in (
+                    ("reasoning", reasoning_text_from_delta(delta)),
+                    ("text", delta.get("content")),
+                ):
+                    if fragment:
+                        await before_delta(kind, fragment)
+                        reply.parts[kind].append(fragment)
+                        await events.emit(kind, text=fragment)
+
+                for call_delta in delta.get("tool_calls") or []:
                     index = int(call_delta.get("index", 0))
-                    current = tool_calls.setdefault(
-                        index,
-                        {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
-                    )
-                    if call_delta.get("id"):
-                        current["id"] = call_delta["id"]
-                    if call_delta.get("type"):
-                        current["type"] = call_delta["type"]
+                    current = reply.add_tool_delta(index, call_delta)
+                    current_call = copy.deepcopy(current)
                     function_delta = call_delta.get("function") or {}
-                    if function_delta.get("name"):
-                        current["function"]["name"] += function_delta["name"]
-                    if function_delta.get("arguments"):
-                        current["function"]["arguments"] += function_delta["arguments"]
-                    current_call = {
-                        "id": current.get("id") or f"call_{stream_id}_{index}",
-                        "type": current.get("type"),
-                        "function": dict(current["function"]),
-                    }
-                    begin_block("tool_call", call_delta, current_call)
-                    await self._emit_stream_event(
-                        "tool_call",
-                        call_delta,
-                        current_call,
-                        {
-                            "model": model,
-                            "round": round_number,
-                            "generation_kind": generation_kind,
-                            "index": index,
-                        },
-                        reason=reason,
-                        assistant=partial_assistant(),
-                        events=events,
-                    )
+                    await before_delta("tool_call", call_delta, current_call, index=index)
                     name_delta = function_delta.get("name") or ""
                     arguments_delta = function_delta.get("arguments") or ""
                     if name_delta or arguments_delta:
@@ -1587,23 +1444,10 @@ class Agent:
                             "name_delta": name_delta,
                             "arguments_delta": arguments_delta,
                             "arguments": current["function"]["arguments"],
-                            "display_key": f"tool-stream:{stream_id}:{index}",
+                            "display_key": f"tool-stream:{reply.id}:{index}",
                         }
                         await events.emit("tool_call_text", call=current_call, preview=event)
-        ordered_calls = []
-        for index in sorted(tool_calls):
-            call = tool_calls[index]
-            if not call.get("id"):
-                call["id"] = f"call_{stream_id}_{index}"
-            ordered_calls.append(call)
-        assistant = {
-            "text": "".join(text_parts),
-            "reasoning": "".join(reasoning_parts),
-            "tool_calls": ordered_calls,
-        }
-        if provider_state is not None:
-            assistant["provider_state"] = provider_state
-        return assistant
+        return reply.snapshot(include_calls=True)
 
     def make_tool_call(
         self, name: str, args: dict[str, Any] | None = None, call_id: str | None = None

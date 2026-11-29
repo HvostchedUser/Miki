@@ -93,6 +93,9 @@ Common settings also include `api_key_file`, `ca_file`, `system_prompt`,
 `compact`, `max_tool_rounds`, and `overflow_retries`. The complete defaults are
 in [miki/settings.py](miki/settings.py).
 
+`max_tool_rounds` limits model rounds within one run. A queued follow-up or a
+retry after context overflow also uses a round, even when no tool runs.
+
 ## Extension interface
 
 The core includes a loader, without optional provider or console implementations.

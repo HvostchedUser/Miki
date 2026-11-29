@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import tempfile
@@ -1123,7 +1124,13 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("ignored", entries[-1]["text"])
 
     async def test_generation_stream_hook_interrupt_without_queue_aborts_run(self):
-        stream = [{"choices": [{"delta": {"content": "stop"}}]}]
+        stream = [
+            {"choices": [{"delta": {"content": "first"}}]},
+            {
+                "choices": [{"delta": {"reasoning_content": "plan", "content": " second"}}],
+                "provider_state": {"cursor": 2},
+            },
+        ]
         with tempfile.TemporaryDirectory() as tmp:
             agent = create_agent(
                 config=False,
@@ -1132,11 +1139,18 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             )
 
             def guard(event, agent):
-                event.interrupt("no stream")
+                if event.current == "first second":
+                    event.interrupt("stop here")
 
             agent.add_hook("generation.stream", guard)
-            with self.assertRaisesRegex(StreamInterrupt, "no stream"):
+            with self.assertRaisesRegex(StreamInterrupt, "stop here"):
                 await agent.run("go")
+            entry = JsonlSession.load(agent.session.path).entries()[-1]
+            self.assertEqual(entry["text"], "first")
+            self.assertEqual(entry["reasoning"], "plan")
+            self.assertEqual(entry["provider_state"], {"cursor": 2})
+            self.assertEqual(entry["warning"], "stream_interrupted")
+            self.assertEqual(entry["tool_calls"], [])
 
     async def test_pending_steer_preempts_reasoning_to_tool_before_tool_execution(self):
         streams = [
@@ -1884,6 +1898,41 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     for entry in entries
                 )
             )
+
+    async def test_cancelled_tool_batch_journals_one_result_per_call(self):
+        calls = [
+            {
+                "index": i,
+                "id": f"call_{i}",
+                "function": {"name": "work", "arguments": json.dumps({"step": i})},
+            }
+            for i in (0, 1, 2)
+        ]
+        stream = [{"choices": [{"delta": {"tool_calls": calls}}]}]
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = create_agent(config=False, cwd=tmp, client=FakeClient([stream]))
+            self.addAsyncCleanup(agent.aclose)
+            started = []
+
+            def work(step: int):
+                started.append(step)
+                if step == 1:
+                    raise asyncio.CancelledError()
+                return ToolResult("done", meta={"step": step})
+
+            agent.add_tool("work", work)
+            with self.assertRaises(asyncio.CancelledError):
+                await agent.run("go")
+
+            self.assertEqual(started, [0, 1])
+            journal = JsonlSession.load(agent.session.path)
+            results = [entry for entry in journal.entries() if entry["type"] == "tool"]
+            self.assertEqual(
+                [entry["tool_call_id"] for entry in results], ["call_0", "call_1", "call_2"]
+            )
+            self.assertEqual([entry["is_error"] for entry in results], [False, True, True])
+            self.assertEqual(results[0]["meta"], {"step": 0})
+            self.assertEqual([entry["args"]["step"] for entry in results], [0, 1, 2])
 
     async def test_default_run_has_no_tool_round_limit(self):
         streams = []
