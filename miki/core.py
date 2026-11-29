@@ -24,7 +24,7 @@ from .common import (
     rough_text_tokens,
     truncate_text,
 )
-from .compaction import CompactionResult, default_compact
+from .compaction import CompactionResult, compaction_request_messages, default_compact
 from .components import HOOKS, Components, ExtensionScope
 from .events import Events
 from .extensions import load_extension, resolve_extension
@@ -1007,13 +1007,15 @@ class Agent:
 
     async def complete_provider_compaction(
         self,
-        messages: list[dict[str, Any]],
-        reason: str,
+        messages: list[dict[str, Any]] | None = None,
+        reason: str = "threshold",
         tools: list[dict[str, Any]] | None = None,
     ) -> ProviderCompactionResult | None:
         adapter = self.compaction_adapter
         if adapter is None or not adapter.is_available():
             return None
+        if messages is None:
+            messages = compaction_request_messages(self, self.build_context(), reason, tools)
         model = self.compaction_model or self.model
         events = self._compaction_events or Events()
         await events.emit(

@@ -182,16 +182,7 @@ async def default_compact(
     # over portable text memory.
     if not agent.compaction_model or agent.compaction_model == agent.model:
         try:
-            provider_result = await agent.complete_provider_compaction(
-                compaction_request_messages(
-                    agent,
-                    agent.build_context(),
-                    reason,
-                    tools,
-                ),
-                reason=reason,
-                tools=tools,
-            )
+            provider_result = await agent.complete_provider_compaction(reason=reason, tools=tools)
         except Exception:
             provider_result = None
         if provider_result:

@@ -22,7 +22,7 @@ def setup(ext):
         except (OSError, ValueError) as exc:
             return ToolResult(f"Cannot open image: {exc}", is_error=True)
         return ToolResult(
-            f"Attached image for visual inspection: {file}",
+            f"Loading image: {file}",
             meta={"images": [str(file)], "image_detail": "high"},
         )
 

@@ -24,6 +24,9 @@ class JsonlSession:
     def __init__(self, path: str | os.PathLike[str], entries: list[dict[str, Any]] | None = None):
         self.path = Path(path)
         self._entries = entries or []
+        self._max_id: int | None = None
+        self._indexed_count = 0
+        self._index_new_ids()
 
     @classmethod
     def load(cls, path: str | os.PathLike[str]) -> "JsonlSession":
@@ -60,11 +63,19 @@ class JsonlSession:
             and (kind is None or entry.get("kind") == kind)
         ]
 
+    def _index_new_ids(self) -> None:
+        count = len(self._entries)
+        for index in range(self._indexed_count, count):
+            entry_id = self._entries[index].get("id")
+            if isinstance(entry_id, int) and (self._max_id is None or entry_id > self._max_id):
+                self._max_id = entry_id
+        self._indexed_count = count
+
     def next_id(self) -> int:
-        numeric_ids = [
-            entry.get("id") for entry in self._entries if isinstance(entry.get("id"), int)
-        ]
-        return (max(numeric_ids) + 1) if numeric_ids else len(self._entries)
+        # A session subclass can persist and append entries through its own store.
+        if self._indexed_count != len(self._entries):
+            self._index_new_ids()
+        return self._max_id + 1 if self._max_id is not None else len(self._entries)
 
     def append(self, entry: dict[str, Any]) -> dict[str, Any]:
         stored = copy.deepcopy(entry)
@@ -75,6 +86,7 @@ class JsonlSession:
             handle.write(json_dumps(stored))
             handle.write("\n")
         self._entries.append(stored)
+        self._index_new_ids()
         return copy.deepcopy(stored)
 
     def append_assistant(

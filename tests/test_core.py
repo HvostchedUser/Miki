@@ -9,7 +9,7 @@ import unittest
 import warnings
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import miki
 from miki import (
@@ -187,6 +187,36 @@ class SessionTests(unittest.TestCase):
             entry = session.append({"type": "user", "text": "new"})
             self.assertEqual(entry["id"], 11)
 
+    def test_next_id_tracks_only_committed_integer_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "s.jsonl"
+            path.write_text('{"id":"legacy"}\n', encoding="utf-8")
+            session = JsonlSession.load(path)
+            session.append({"id": "imported"})
+            self.assertEqual(session.next_id(), 2)
+            session.append({"id": -3})
+            self.assertEqual(session.next_id(), -2)
+            session.append({"id": 10})
+            session.append({"id": 4})
+            with patch.object(Path, "open", side_effect=OSError("write failed")):
+                with self.assertRaises(OSError):
+                    session.append({"id": 99})
+            self.assertEqual(session.append({"type": "user"})["id"], 11)
+            self.assertEqual(JsonlSession.load(path).next_id(), 12)
+
+    def test_next_id_sees_entries_appended_by_a_custom_store(self):
+        class StoreSession(JsonlSession):
+            def append(self, entry):
+                stored = dict(entry)
+                stored.setdefault("id", self.next_id())
+                self._entries.append(stored)
+                return stored
+
+        session = StoreSession("unused.jsonl", [{"id": 8}])
+        self.assertEqual(session.append({})["id"], 9)
+        session.append({"id": 21})
+        self.assertEqual(session.append({})["id"], 22)
+
     def test_latest_compact_controls_active_entries(self):
         with tempfile.TemporaryDirectory() as tmp:
             session = JsonlSession.load(Path(tmp) / "s.jsonl")
@@ -265,6 +295,10 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("miki.view_image", agent.extension_sources)
             next_messages = client.stream_messages[1][-4:]
             self.assertEqual([m["role"] for m in next_messages], ["tool", "tool", "user", "user"])
+            self.assertEqual(
+                [message["content"] for message in next_messages[:2]],
+                [f"Loading image: {root / name}" for name in ("first.png", "second.png")],
+            )
             for message, name in zip(next_messages[2:], ("first.png", "second.png")):
                 label, image = message["content"]
                 self.assertIn(str(root / name), label["text"])
@@ -845,7 +879,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     "tool_call_id": "call_1",
                     "name": "view_image",
                     "args": {"path": str(image)},
-                    "result": f"Attached image for visual inspection: {image}",
+                    "result": f"Loading image: {image}",
                     "meta": {"images": [str(image)], "image_detail": "high"},
                 }
             )
@@ -2892,6 +2926,26 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await agent.maybe_compact("manual", force=True))
             self.assertEqual(len(client.complete_messages), 1)
             self.assertNotIn("provider_state", session.latest_compact())
+
+    async def test_portable_compaction_only_reads_images_in_the_summary_request(self):
+        unavailable = Mock()
+        unavailable.is_available.return_value = False
+        for adapter in (None, unavailable):
+            with self.subTest(adapter=adapter), tempfile.TemporaryDirectory() as tmp:
+                client = FakeClient()
+                agent = create_agent(config=False, cwd=tmp, client=client, keep_last=1)
+                self.addAsyncCleanup(agent.aclose)
+                agent.compaction_adapter = adapter
+                for name in ("old.png", "recent.png"):
+                    path = Path(tmp) / name
+                    path.write_bytes(b"image fixture")
+                    agent.session.append({"type": "user", "text": name, "images": [str(path)]})
+                with patch("miki.tools.data_url_for_image", wraps=data_url_for_image) as encode:
+                    self.assertTrue(await agent.maybe_compact("manual", force=True))
+                encode.assert_called_once_with(str(Path(tmp) / "old.png"))
+                self.assertEqual(len(client.complete_messages), 1)
+        unavailable.is_available.assert_called_once_with()
+        unavailable.compact.assert_not_called()
 
     async def test_provider_adapter_failure_uses_bounded_text_fallback(self):
         class FailingAdapter:
